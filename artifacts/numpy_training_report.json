@@ -1,6 +1,8 @@
 {
-  "dados": "96 capturas de godot-demo-projects (MIT), maioria 1280x720/1600x900, poucas 1080p/4K, com HUD sintetico; 80 treino, 16 validacao",
-  "rede_isolada_psnr_db": {"leve": {"geral": [20.55, 21.58], "hud": [17.46, 18.47]}, "alta": {"geral": [21.84, 23.52], "hud": [18.75, 20.61]}},
-  "pipeline_simulado_8_imagens_psnr_db": {"leve": {"geral": [26.71, 27.55], "hud": [17.77, 18.43]}, "alta": {"geral": [27.40, 28.98], "hud": [18.16, 20.47]}},
-  "nota": "Valores [antes, depois]. A validacao tambem escolheu o melhor checkpoint. Simulacao nao inclui nitidez nem temporal."
+  "dados": "godot-demo-projects (MIT) + HUD sintetico; 50% das amostras de treino sem antisserrilhado",
+  "pipeline_simulado_psnr_db": {
+    "serrilhado_16_imagens": {"bilinear": 27.22, "original": {"leve": 25.61, "alta": 26.22}, "v4": {"leve": 25.27, "alta": 24.59}, "v5": {"leve": 26.51, "alta": 26.68}},
+    "filtrado_8_imagens": {"bilinear": 25.90, "original": {"leve": 26.71, "alta": 27.40}, "v4": {"leve": 27.55, "alta": 28.98}, "v5": {"leve": 27.18, "alta": 28.42}}
+  },
+  "nota": "Simulacao sem nitidez nem temporal. Em entrada muito serrilhada a rede ainda perde para o bilinear."
 }

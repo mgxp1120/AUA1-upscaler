@@ -113,14 +113,20 @@ def add_hud(im, rng):
 
 def luma(im): a = np.asarray(im, np.float32)/255; return a @ np.array([.299,.587,.114], np.float32)
 
-def samples(files, count, patch, rng, hud_frac=.4):
+def samples(files, count, patch, rng, hud_frac=.4, alias_frac=.5):
     X, T, H = [], [], []; r = patch//2
     kern = [Image.Resampling.BOX, Image.Resampling.BILINEAR, Image.Resampling.BICUBIC, Image.Resampling.LANCZOS]
     for f in files:
         im = Image.open(f).convert("RGB")
         im = im.crop((0, 0, im.width//2*2, im.height//2*2))
         im, mask = add_hud(im, rng)
-        hr = luma(im); lr = luma(im.resize((im.width//2, im.height//2), kern[rng.integers(4)]))
+        if rng.random() < alias_frac:   # jogo sem antisserrilhado: LR por amostragem pontual
+            im = im.crop((0, 0, im.width//4*4, im.height//4*4)); mask = mask.crop((0, 0) + im.size)
+            lr = luma(im)[2::4, 2::4]
+            half = (im.width//2, im.height//2)
+            hr = luma(im.resize(half, Image.Resampling.BOX)); mask = mask.resize(half, Image.Resampling.BOX)
+        else:
+            hr = luma(im); lr = luma(im.resize((im.width//2, im.height//2), kern[rng.integers(4)]))
         hm = np.asarray(mask).reshape(lr.shape[0], 2, lr.shape[1], 2).max((1,3)) > 0
         hy, hx = np.nonzero(hm[r:-r, r:-r])
         n = int(count*hud_frac); pick = rng.integers(len(hy), size=n)

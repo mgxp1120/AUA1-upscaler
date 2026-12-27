@@ -16,12 +16,12 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn("D3D11_ASYNC_GETDATA_DONOTFLUSH", self.main)
         self.assertIn("gpuFrameGate.tryBegin(ctx.get())", self.main)
         self.assertIn("if (pendingFrame) ++gpuBusyDrops", self.main)
-        self.assertNotIn("WaitForSingleObject(frameLatency", self.main)
+        self.assertIn("WaitForSingleObjectEx(latencyHandle, 0, FALSE)", self.main)
 
     def test_overlay_presentation_is_nonblocking_and_latency_limited(self):
         self.assertIn("DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT", self.main)
         self.assertIn("SetMaximumFrameLatency(1)", self.main)
-        self.assertIn("chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT)", self.main)
+        self.assertIn("chain->Present(syncEnabled() ? 1 : 0, DXGI_PRESENT_DO_NOT_WAIT)", self.main)
         self.assertIn("DXGI_ERROR_WAS_STILL_DRAWING", self.main)
 
     def test_wgc_free_threaded_device_context_is_multithread_protected(self):
@@ -38,7 +38,7 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn("if (!active_) { frameAttempted_ = false; return; }", self.main)
 
     def test_message_loop_waits_for_capture_event_without_four_ms_spin(self):
-        self.assertIn("MsgWaitForMultipleObjects(1, waitHandles, FALSE, (pendingFrame || dirty) ? 1 : 50, QS_ALLINPUT)", self.main)
+        self.assertIn("MsgWaitForMultipleObjects(needSlot ? 2 : 1, waitHandles, FALSE", self.main)
         self.assertNotIn("WaitForSingleObject(frameEvent, 4)", self.main)
 
     def test_capture_coalescing_drops_are_counted_separately(self):

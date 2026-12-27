@@ -18,3 +18,11 @@
 - Tela cheia exclusiva e captura protegida não funcionam.
 - Alguns jogos (ex.: Watch Dogs 2) podem manter a resolução interna ao redimensionar a janela:
   escolha "Não alterar o jogo" e reduza a resolução nas opções do próprio jogo.
+
+## v5
+- Pesos retreinados com entrada serrilhada (a v4 piorava a imagem em jogos sem antisserrilhado).
+
+## v6
+- "Sincronizar tela": no máximo um quadro por atualização do monitor, sempre o mais novo, sem bloquear.
+- Contador detalhado mostra o pior intervalo entre quadros exibidos.
+- Menos trabalho repetido: cursor do sistema só muda quando preciso; limpeza de tela só com barras pretas.

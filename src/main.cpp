@@ -281,6 +281,28 @@ cap::GraphicsCaptureSession session{nullptr};
 cap::Direct3D11CaptureFrame pendingFrame{nullptr}; // quadro mais novo aguardando a GPU
 bool gotFrame, timerRaised;
 ULONGLONG startTick;
+// Sincronia: um quadro por atualizacao do monitor, sempre o mais novo, sem bloquear a thread.
+HANDLE latencyHandle;
+bool slotHeld, cursorHidden;
+ULONGLONG slotWaitSince;
+LONGLONG lastShownQpc;
+double worstShownMs;
+
+bool syncEnabled() { return IsDlgButtonChecked(ui, 8) == BST_CHECKED; }
+
+bool swapSlotReady() {
+    if (!latencyHandle || !syncEnabled() || slotHeld) return true;
+    if (WaitForSingleObjectEx(latencyHandle, 0, FALSE) == WAIT_OBJECT_0) slotHeld = true;
+    else if (!slotWaitSince) slotWaitSince = GetTickCount64();
+    else if (GetTickCount64() - slotWaitSince > 100) slotHeld = true; // driver sem sinal: nao trava
+    return slotHeld;
+}
+
+void showSystemCursor(bool show) {
+    if (show != cursorHidden) return;
+    MagShowSystemCursor(show);
+    cursorHidden = !show;
+}
 
 // Sem isso, um jogo sem limite de FPS deixa o AUA1 no fim da fila da GPU.
 void raiseGpuPriority() {
@@ -535,6 +557,7 @@ void saveSettings() {
     write(L"AI", std::max(0, sel(aiBox)));
     write(L"FPS", std::max(0, sel(fpsBox)));
     write(L"Temporal", IsDlgButtonChecked(ui, 4) == BST_CHECKED);
+    write(L"Sync", syncEnabled());
     write(L"DarkTheme", darkTheme ? 1 : 0);
     write(L"OnlineLearning", IsDlgButtonChecked(ui, 7) == BST_CHECKED);
 }
@@ -552,6 +575,7 @@ void loadSettings() {
     pick(aiBox, L"AI", 1, 3);
     pick(fpsBox, L"FPS", 1, 3);
     CheckDlgButton(ui, 4, GetPrivateProfileIntW(L"Settings", L"Temporal", 0, settingsFile.c_str()) ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(ui, 8, GetPrivateProfileIntW(L"Settings", L"Sync", 1, settingsFile.c_str()) ? BST_CHECKED : BST_UNCHECKED);
     darkTheme = GetPrivateProfileIntW(L"Settings", L"DarkTheme", 1, settingsFile.c_str()) != 0;
     CheckDlgButton(ui, 7, GetPrivateProfileIntW(L"Settings", L"OnlineLearning", 0, settingsFile.c_str())
         ? BST_CHECKED : BST_UNCHECKED);
@@ -605,8 +629,10 @@ void stop() {
     session = nullptr; pool = nullptr;
     pendingFrame = nullptr; icon = Tex{}; lastCursor = nullptr; dirty = false;
     if (timerRaised) { timeEndPeriod(1); timerRaised = false; }
+    if (latencyHandle) { CloseHandle(latencyHandle); latencyHandle = nullptr; }
+    slotHeld = false; slotWaitSince = 0; lastShownQpc = 0; worstShownMs = 0.0;
     ClipCursor(nullptr);
-    MagShowSystemCursor(TRUE);
+    showSystemCursor(true);
     if (overlay) DestroyWindow(overlay);
     overlay = nullptr; rtv = nullptr; chain = nullptr;
     if (ctx) {
@@ -712,9 +738,9 @@ void start() {
     if (waitableSwapChain) {
         auto chain2 = chain.as<IDXGISwapChain2>();
         if (chain2) {
-            // Do not wait on this handle: the non-blocking GPU gate below controls
-            // work submission, and Present(DO_NOT_WAIT) handles compositor pressure.
+            // The handle is only polled / waited on by the message loop, never blocking.
             chain2->SetMaximumFrameLatency(1);
+            latencyHandle = chain2->GetFrameLatencyWaitableObject();
         }
     }
     com_ptr<ID3D11Texture2D> back;
@@ -918,7 +944,8 @@ bool present(bool cursorOn) {
     ID3D11Buffer* b = cbuf.get();
     ID3D11SamplerState* ss = sampler.get();
     ctx->OMSetRenderTargets(1, &r, nullptr);
-    ctx->ClearRenderTargetView(rtv.get(), black);
+    // Sem barras pretas o desenho cobre a tela toda: limpar seria trabalho perdido.
+    if (VX > 0 || VY > 0) ctx->ClearRenderTargetView(rtv.get(), black);
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->VSSetShader(vs.get(), nullptr, 0);
     ctx->PSSetShader(psSharp.get(), nullptr, 0);
@@ -957,7 +984,7 @@ bool present(bool cursorOn) {
     gpuProfiler.endStage(ctx.get(), GpuStage::Presentation);
     // Submit immediately without blocking the game thread on another VSync.
     // DXGI_ERROR_WAS_STILL_DRAWING is a dropped overlay update, not a fatal error.
-    const HRESULT presentHr = chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+    const HRESULT presentHr = chain->Present(syncEnabled() ? 1 : 0, DXGI_PRESENT_DO_NOT_WAIT);
     gpuFrameGate.submit(ctx.get());
     gpuProfiler.endFrame(ctx.get());
     if (presentHr == DXGI_ERROR_WAS_STILL_DRAWING) {
@@ -965,6 +992,12 @@ bool present(bool cursorOn) {
         return false;
     }
     check_hresult(presentHr);
+    slotHeld = false; slotWaitSince = 0;
+    LARGE_INTEGER shownAt{};
+    QueryPerformanceCounter(&shownAt);
+    if (lastShownQpc && qpcFrequency.QuadPart > 0)
+        worstShownMs = std::max(worstShownMs, double(shownAt.QuadPart - lastShownQpc) * 1000.0 / double(qpcFrequency.QuadPart));
+    lastShownQpc = shownAt.QuadPart;
     ++shown;
     return true;
 }
@@ -1003,7 +1036,7 @@ void tick() {
         if (!hidden) {
             ShowWindow(overlay, SW_HIDE);
             ClipCursor(nullptr);
-            MagShowSystemCursor(TRUE);
+            showSystemCursor(true);
             hidden = true;
             captureHistoryReady = false;
             historyValid = false;
@@ -1044,12 +1077,14 @@ void tick() {
     if (!GetClipCursor(&clip) || clip.left < client.left || clip.top < client.top ||
         clip.right > client.right || clip.bottom > client.bottom)
         ClipCursor(&client);
-    MagShowSystemCursor(FALSE);
+    showSystemCursor(false);
 
     if (pendingFrame || (W && (moved || dirty))) {
         // If the GPU is still working on the previous AUA1 frame, discard this
         // newest capture rather than building latency in an internal queue.
-        if (gpuFrameGate.tryBegin(ctx.get())) {
+        if (!swapSlotReady()) {
+            if (moved) dirty = true; // o laco acorda quando o monitor liberar
+        } else if (gpuFrameGate.tryBegin(ctx.get())) {
             const auto frame = std::exchange(pendingFrame, nullptr);
             LARGE_INTEGER submitStart{}, submitEnd{};
             QueryPerformanceCounter(&submitStart);
@@ -1091,12 +1126,12 @@ void tick() {
         const wchar_t* names[]{L"Desligada", L"Leve", L"Alta"};
         wchar_t t[512];
         swprintf_s(t, 512,
-            L"Captura %.0f (intervalo %.1f ms, idade %.1f ms) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | fila GPU %u/2 | descartes captura %d / GPU %d / Present %d\nGPU ms (amostra 1/4): captura %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f | CPU envio %.2f ms",
+            L"Captura %.0f (intervalo %.1f ms, idade %.1f ms) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | fila GPU %u/2 | descartes captura %d / GPU %d / Present %d\nGPU ms (amostra 1/4): captura %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f | CPU envio %.2f ms | pior quadro %.0f ms",
             captureFps, captureIntervalMs, captureAgeMs, processFps, displayFps,
             W, H, DW, DH, names[sel(aiBox)], gpuFrameGate.pendingCount(), captureStaleDrops, gpuBusyDrops, presentBusyDrops,
             gpuProfiler.milliseconds(GpuStage::Capture), gpuProfiler.milliseconds(GpuStage::Motion),
             gpuProfiler.milliseconds(GpuStage::Neural), gpuProfiler.milliseconds(GpuStage::Composite),
-            gpuProfiler.milliseconds(GpuStage::Presentation), cpuSubmitMs);
+            gpuProfiler.milliseconds(GpuStage::Presentation), cpuSubmitMs, worstShownMs);
         SetWindowTextW(status, t);
         if (onlineLearner.running()) {
             wchar_t learnerText[192]{};
@@ -1115,6 +1150,7 @@ void tick() {
         }
         captures = processedFrames = shown = 0;
         captureStaleDrops = gpuBusyDrops = presentBusyDrops = 0;
+        worstShownMs = 0.0;
         tick0 = GetTickCount64();
     }
 }
@@ -1149,7 +1185,7 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         applyTheme();
         saveSettings();
     }
-    if (m == WM_COMMAND && (LOWORD(w) == 4 || LOWORD(w) == 5) && HIWORD(w) == BN_CLICKED)
+    if (m == WM_COMMAND && (LOWORD(w) == 4 || LOWORD(w) == 5 || LOWORD(w) == 8) && HIWORD(w) == BN_CLICKED)
         saveSettings();
     if (m == WM_COMMAND && LOWORD(w) == 7 && HIWORD(w) == BN_CLICKED) {
         saveSettings();
@@ -1223,6 +1259,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     aiBox = combo(L"IA (Ctrl+Alt+A):", 118, {L"Desligada", L"Leve", L"Alta (mais pesada)"}, 1);
     fpsBox = combo(L"Contador:", 151, {L"Desligado", L"Só FPS", L"Detalhado"}, 1);
     tmpBox = ctl(L"BUTTON", L"Temporal (custa GPU)", BS_AUTOCHECKBOX, 105, 186, 145, 24, 4);
+    ctl(L"BUTTON", L"Sincronizar tela", BS_AUTOCHECKBOX, 260, 186, 140, 24, 8);
+    CheckDlgButton(ui, 8, BST_CHECKED);
     ctl(L"STATIC", L"⚠️ Recomendado: ativar o VSync dentro do jogo.", 0, 12, 210, 398, 22, 0);
     CheckDlgButton(ui, 4, BST_UNCHECKED); // opt-in: avoids motion + temporal passes by default
     ctl(L"STATIC", L"Tema:", 0, 12, 238, 55, 22, 0);
@@ -1252,8 +1290,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             TranslateMessage(&msg); DispatchMessageW(&msg);
         }
         if (!overlay) { WaitMessage(); continue; }
-        HANDLE waitHandles[]{frameEvent};
-        MsgWaitForMultipleObjects(1, waitHandles, FALSE, (pendingFrame || dirty) ? 1 : 50, QS_ALLINPUT);
+        const bool work = pendingFrame || dirty;
+        const bool needSlot = work && latencyHandle && !slotHeld && syncEnabled();
+        HANDLE waitHandles[]{frameEvent, latencyHandle};
+        const DWORD woke = MsgWaitForMultipleObjects(needSlot ? 2 : 1, waitHandles, FALSE,
+            work && !needSlot ? 1 : 50, QS_ALLINPUT);
+        if (needSlot && woke == WAIT_OBJECT_0 + 1) slotHeld = true;
         try { tick(); }
         catch (winrt::hresult_error const& e) { stop(); resetIfDeviceLost(); MessageBoxW(ui, e.message().c_str(), L"AUA1", MB_ICONERROR); }
     }
