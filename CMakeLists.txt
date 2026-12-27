@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.20)
+project(AUA1 CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
+find_program(FXC fxc REQUIRED HINTS "C:/Program Files (x86)/Windows Kits/10/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64")
+foreach(s cs_motion cs_conv1 cs_conv2 cs_temporal vs_main ps_sharp ps_cursor)
+  string(SUBSTRING ${s} 0 2 type)
+  add_custom_command(OUTPUT ${s}.h
+    COMMAND ${FXC} /nologo /O3 /T ${type}_5_0 /E ${s} /Vn g_${s} /Fh ${s}.h ${CMAKE_SOURCE_DIR}/src/shaders.hlsl
+    DEPENDS src/shaders.hlsl src/weights.hlsli VERBATIM)
+  list(APPEND HEADERS ${CMAKE_CURRENT_BINARY_DIR}/${s}.h)
+endforeach()
+add_executable(AUA1 WIN32 src/main.cpp ${HEADERS})
+target_include_directories(AUA1 PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_compile_options(AUA1 PRIVATE /utf-8 /O2 /EHsc)
+target_link_libraries(AUA1 d3d11 dxgi dwmapi magnification windowsapp)
