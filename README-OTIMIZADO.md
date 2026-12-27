@@ -28,3 +28,7 @@ A revisão adota princípios gerais observáveis em upscalers temporais modernos
 
 - NVIDIA: https://developer.nvidia.com/blog/nvidia-dlss-4-5-delivers-super-resolution-upgrades-and-new-dynamic-multi-frame-generation/
 - AMD GPUOpen: https://gpuopen.com/manuals/fsr_sdk/techniques/super-resolution-ml/
+
+### Treinamento candidato e interpretação das métricas
+
+O script `tools/train_game_dataset.py` treina apenas um candidato compatível com a rede Leve. A validação atual mede erro de **predição do resíduo de luminância** em arquivos/cenas retidos; os valores em dB não representam PSNR da imagem reconstruída completa. A aprovação de um candidato exige comparação visual e avaliação do pipeline completo no jogo. Os pesos de produção não são sobrescritos pelo treinamento.

@@ -247,6 +247,24 @@ void run(ID3D11ComputeShader* cs, std::initializer_list<ID3D11ShaderResourceView
     ctx->CSSetUnorderedAccessViews(0, 2, nu, nullptr);
 }
 
+// Motion operates on one vector per 8x8 source block, not per source pixel.
+// Dispatching it with the generic pixel-sized dimensions launched roughly 64x
+// more threads than the shader could use. This path sizes the grid in blocks.
+void runMotion(int width, int height) {
+    const UINT blocksX = UINT((width + 7) / 8);
+    const UINT blocksY = UINT((height + 7) / 8);
+    ID3D11ShaderResourceView* resources[7]{cur.s.get(), prev.s.get()};
+    ID3D11ShaderResourceView* noResources[7]{};
+    ID3D11UnorderedAccessView* outputs[2]{mv.u.get(), nullptr};
+    ID3D11UnorderedAccessView* noOutputs[2]{};
+    ctx->CSSetShaderResources(0, 7, resources);
+    ctx->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
+    ctx->CSSetShader(motion.get(), nullptr, 0);
+    ctx->Dispatch((blocksX + 7) / 8, (blocksY + 7) / 8, 1);
+    ctx->CSSetShaderResources(0, 7, noResources);
+    ctx->CSSetUnorderedAccessViews(0, 2, noOutputs, nullptr);
+}
+
 int sel(HWND c) { return int(SendMessageW(c, CB_GETCURSEL, 0, 0)); }
 
 void initSettingsPath() {
@@ -430,7 +448,9 @@ void start() {
     const int mw = mon.right - mon.left, mh = mon.bottom - mon.top;
     overlay = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
         L"AUA1O", L"", WS_POPUP, mon.left, mon.top, mw, mh, nullptr, nullptr, nullptr, nullptr);
-    SetLayeredWindowAttributes(overlay, 0, 255, LWA_ALPHA);
+    // Keep the HWND transparent while its first captured frame is being prepared.
+    // This prevents an uninitialized swap-chain buffer from covering the game.
+    SetLayeredWindowAttributes(overlay, 0, 0, LWA_ALPHA);
 
     com_ptr<IDXGIAdapter> ad;
     check_hresult(dev.as<IDXGIDevice>()->GetAdapter(ad.put()));
@@ -471,6 +491,7 @@ void start() {
     try { session.MinUpdateInterval(std::chrono::milliseconds(1)); } catch (...) {}
     pendingFrame = nullptr;
     session.StartCapture();
+    ShowWindow(overlay, SW_SHOWNA); // transparent until the first successful Present
     W = H = captures = processedFrames = shown = droppedFrames = 0;
     outputInvalid = true;
     hidden = false;
@@ -512,6 +533,9 @@ bool process(cap::Direct3D11CaptureFrame const& frame) {
     const auto size = frame.ContentSize();
     if (size.Width != poolSize.Width || size.Height != poolSize.Height) {
         poolSize = size;
+        outputInvalid = true;
+        captureHistoryReady = false;
+        historyValid = false;
         pool.Recreate(rtDev, FMT, 2, size);
         return false;
     }
@@ -561,7 +585,7 @@ bool process(cap::Direct3D11CaptureFrame const& frame) {
 
     if (useHistory) {
         gpuProfiler.beginStage(ctx.get(), GpuStage::Motion);
-        run(motion.get(), {cur.s.get(), prev.s.get()}, mv.u.get(), nullptr, (W + 7) / 8, (H + 7) / 8);
+        runMotion(W, H);
         gpuProfiler.endStage(ctx.get(), GpuStage::Motion);
     }
     if (ai > 0) gpuProfiler.beginStage(ctx.get(), GpuStage::Neural);
@@ -592,7 +616,7 @@ bool process(cap::Direct3D11CaptureFrame const& frame) {
     return true;
 }
 
-void present(bool cursorOn) {
+bool present(bool cursorOn) {
     if (!gpuProfiler.active()) gpuProfiler.beginFrame(ctx.get());
     gpuProfiler.beginStage(ctx.get(), GpuStage::OverlayDraw);
     const float black[4]{0, 0, 0, 1};
@@ -640,9 +664,12 @@ void present(bool cursorOn) {
     const bool syncToVBlank = IsDlgButtonChecked(ui, 5) == BST_CHECKED;
     const UINT presentFlags = (!syncToVBlank && tearingSupported)
         ? DXGI_PRESENT_ALLOW_TEARING : 0;
-    check_hresult(chain->Present(syncToVBlank ? 1 : 0, presentFlags));
+    const HRESULT presentResult = chain->Present(syncToVBlank ? 1 : 0, presentFlags);
     gpuProfiler.endFrame(ctx.get());
+    if (presentResult == DXGI_STATUS_OCCLUDED) return false;
+    check_hresult(presentResult);
     shown++;
+    return true;
 }
 
 void drawHud(const wchar_t* text) {
@@ -697,14 +724,22 @@ void tick() {
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
         return;
     }
-    if (hidden || !IsWindowVisible(overlay)) { ShowWindow(overlay, SW_SHOWNA); hidden = false; }
+    // Keep the overlay hidden until a valid captured frame has been rendered and
+    // successfully presented. Showing an uninitialized flip-model backbuffer can
+    // cover the game with undefined (often white) contents.
+    if (hidden) {
+        hidden = false;
+        outputInvalid = true;
+        captureHistoryReady = false;
+        historyValid = false;
+        }
     GetClientRect(game, &client);
     MapWindowPoints(game, nullptr, (POINT*)&client, 2);
     if (W && (client.right - client.left != W || client.bottom - client.top != H))
         outputInvalid = true;
     // First wait for capture readiness and collect the newest WGC frame. The DXGI
     // latency handle is then waited before any GPU copy/compute/draw work begins.
-    WaitForSingleObject(frameEvent, 4);
+    if (!pendingFrame) WaitForSingleObject(frameEvent, 4);
     cap::Direct3D11CaptureFrame frame = pendingFrame;
     pendingFrame = nullptr;
     collectNewestFrame(frame);
@@ -723,8 +758,11 @@ void tick() {
             // DXGI recommends waiting before starting rendering for this frame.
             // Capture is already ready, so this avoids both a premature vblank wait
             // and a second frame-latency wait at Present.
-            const DWORD waitResult = MsgWaitForMultipleObjects(1, &vsync, FALSE, 50, QS_ALLINPUT);
-            if (waitResult == WAIT_TIMEOUT || waitResult == WAIT_OBJECT_0 + 1) {
+            // Use a short, message-pump-friendly wait slice. The outer loop pumps
+            // Win32 messages between slices; queued input can therefore never
+            // masquerade as a signaled frame-latency handle or starve presentation.
+            const DWORD waitResult = WaitForSingleObject(vsync, 2);
+            if (waitResult == WAIT_TIMEOUT) {
                 pendingFrame = frame;
                 dirty = true;
                 return;
@@ -743,8 +781,12 @@ void tick() {
         const bool outputReady = frame ? process(frame) : true;
         if (frame && !outputReady) ++droppedFrames;
         if (W && outputReady && !outputInvalid) {
-            present(on);
-            dirty = false;
+            if (present(on)) {
+                dirty = false;
+                // The swap-chain now contains a valid image; reveal it atomically.
+                SetLayeredWindowAttributes(overlay, 0, 255, LWA_ALPHA);
+                if (!IsWindowVisible(overlay)) ShowWindow(overlay, SW_SHOWNA);
+            }
         }
     }
 
@@ -886,6 +928,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
                 MagUninitialize();
+                if (frameEvent) { CloseHandle(frameEvent); frameEvent = nullptr; }
                 if (uiBrush) DeleteObject(uiBrush);
                 return 0;
             }
