@@ -1,12 +1,16 @@
 # AUA1 — notas de implementação e validação
 
-## Sincronização e apresentação
+## Sincronização, fila e diagnóstico de quadros
 
-O AUA1 não aplica VSync próprio ao overlay. A versão anterior esperava o `GetFrameLatencyWaitableObject` e apresentava com `Present(1)`, criando uma segunda cadência de sincronização independente da cadência do jogo. Essa espera foi removida. O overlay apresenta a captura mais recente com `Present(0, 0)` e deixa o compositor do Windows compor a janela transparente, sem solicitar tearing explícito nem impor outro intervalo vertical.
+A versão anterior já apresentava com intervalo zero, mas não limitava explicitamente o trabalho GPU pendente. Em jogos nos quais a captura chega mais rápido do que a reconstrução termina, isso podia acumular trabalho e aumentar a idade visual do frame. Agora o overlay usa `Present(0, DXGI_PRESENT_DO_NOT_WAIT)` e deixa o compositor do Windows compor a janela. Quando o driver aceita, a swap chain flip-model é criada com `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` e limite de latência de 1 frame; se a criação opcional falhar, o app tenta uma swap chain flip-model sem esse sinalizador. O app não espera o objeto de latência: a sincronização de VSync continua a cargo do jogo, conforme o aviso da interface.
 
-A interface mostra: **“⚠️ Recomendado: ativar o VSync dentro do jogo.”** Essa é uma recomendação, não uma configuração controlada pelo AUA1. A compatibilidade final ainda depende de como cada jogo apresenta seus frames e de o jogo estar em modo janela/janela sem bordas.
+Foi adicionado um gate de submissão com uma consulta `D3D11_QUERY_EVENT`. Antes de processar outra captura, o app consulta a conclusão sem bloquear (`D3D11_ASYNC_GETDATA_DONOTFLUSH`); se o frame anterior ainda estiver na GPU, descarta a captura nova em vez de acumular trabalho atrasado. A fila foi reduzida para um único frame pendente. `Present` também usa `DXGI_PRESENT_DO_NOT_WAIT`; `DXGI_ERROR_WAS_STILL_DRAWING` vira uma atualização descartada, não um travamento do loop. Isso limita a fila, mas pode reduzir a taxa processada quando a GPU não acompanha a taxa do jogo.
 
-A taxa nominal do monitor é obtida por `EnumDisplaySettingsW`. Os contadores exibem separadamente frames retirados da captura, frames processados e chamadas `Present` bem-sucedidas (submissões à swap chain, não scanout físico). Consultas `D3D11_QUERY_TIMESTAMP` com `D3D11_QUERY_TIMESTAMP_DISJOINT` medem, sem bloquear, cópia, movimento, inferência, composição e desenho do overlay. O estágio Captura mede a cópia de textura, não a espera WGC; o estágio Desenho termina antes de `Present`. Nenhum deles mede scanout ou latência ponta a ponta.
+Os diagnósticos agora mostram intervalo entre frames do compositor e idade da captura com `Direct3D11CaptureFrame.SystemRelativeTime`, fila GPU ocupada, frames descartados por captura substituída/pressão da GPU/Present e tempo de submissão CPU. `Captura`, `IA` e `Present` continuam sendo contadores distintos; `Present` representa submissões aceitas pela swap chain, não scanout físico. As consultas timestamp medem os estágios GPU, mas não a latência de ponta a ponta.
+
+A detecção de foco aceita a janela principal, janelas proprietárias e outras janelas do mesmo processo do jogo, evitando ocultar o overlay ao abrir alguns popups internos. A configuração de captura não força mais um intervalo mínimo explícito de 1 ms.
+
+A interface recomenda: **“⚠️ Recomendado: ativar o VSync dentro do jogo.”** A compatibilidade continua condicionada à captura WGC: usar janela ou janela sem bordas. Tela cheia exclusiva, conteúdo protegido, certos anti-cheats e alguns caminhos de apresentação podem impedir a captura; nenhum overlay externo consegue garantir suporte universal a todos os jogos/modos.
 
 ## Interface e preferências
 
@@ -32,3 +36,8 @@ Não foi possível baixar/treinar com o dataset externo de jogos neste ambiente 
 A interface tem a opção **Machine Learning online (beta)**, desligada por padrão. A cada 120 frames, um compute shader produz uma amostra 32×32; uma fila de readback assíncrona e limitada entrega a amostra a uma thread separada. Um micro-modelo atualiza lentamente um perfil por executável para adaptar ganho neural, proteção de contornos HUD-like, confiança temporal e limite do resíduo. Se todos os slots estiverem ocupados, a amostra é descartada: o render não espera pelo treinador.
 
 Os perfis ficam em `%LOCALAPPDATA%\AUA1\profiles`. Esse mecanismo não modifica os pesos convolucionais da rede principal, porque não existe uma referência HR do jogo para supervisionar essa atualização. É um adaptador online com pseudo-rótulos baseados em estatísticas visuais, experimental e sem garantia de melhoria em todo jogo.
+
+
+## Concorrência WGC/D3D11 e overhead
+
+A frame pool usa `CreateFreeThreaded`, portanto sua atividade pode ocorrer em uma thread interna. O contexto imediato D3D11 é protegido por `ID3D11Multithread::SetMultithreadProtected(TRUE)` antes de ser fornecido ao WGC. O loop principal aguarda o evento de captura e mensagens da UI, com watchdog de 50 ms, e o profiler coleta timestamps em 1 de cada 4 frames para reduzir overhead de diagnóstico.

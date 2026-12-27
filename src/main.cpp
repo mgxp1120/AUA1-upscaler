@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <dxgi1_5.h>
 #include <dwmapi.h>
 #include <magnification.h>
@@ -25,6 +26,7 @@
 #include <mutex>
 #include <thread>
 #include <cstring>
+#include <cstdint>
 #include "cs_motion.h"
 #include "cs_conv1.h"
 #include "cs_conv2.h"
@@ -62,6 +64,8 @@ class GpuProfiler {
     std::array<Slot, 4> slots_{};
     std::array<double, 5> milliseconds_{};
     size_t next_{};
+    uint64_t frameCounter_{};
+    bool frameAttempted_{};
     Slot* active_{};
 public:
     void initialize(ID3D11Device* device) {
@@ -78,7 +82,13 @@ public:
 
     void beginFrame(ID3D11DeviceContext* context) {
         poll(context);
-        if (active_ || slots_[next_].pending) return;
+        // A call sequence may enter here once during capture and again during
+        // overlay-only redraw. Treat both as one frame for the sampling cadence.
+        if (frameAttempted_) return;
+        frameAttempted_ = true;
+        // Timestamp/disjoint queries are diagnostic only. Sample one frame in four
+        // to keep the profiler itself from adding avoidable driver overhead.
+        if (active_ || slots_[next_].pending || ((frameCounter_++ & 3u) != 0u)) return;
         auto& slot = slots_[next_];
         slot.used.fill(false);
         context->Begin(slot.disjoint.get());
@@ -99,10 +109,11 @@ public:
     }
 
     void endFrame(ID3D11DeviceContext* context) {
-        if (!active_) return;
+        if (!active_) { frameAttempted_ = false; return; }
         context->End(active_->disjoint.get());
         active_->pending = true;
         active_ = nullptr;
+        frameAttempted_ = false;
         next_ = (next_ + 1) % slots_.size();
     }
 
@@ -153,7 +164,66 @@ public:
 
     void abandon(ID3D11DeviceContext* context) {
         if (active_ && context) endFrame(context);
-        else active_ = nullptr;
+        else { active_ = nullptr; frameAttempted_ = false; }
+    }
+};
+
+// Bounds the number of AUA1 frames submitted to the GPU. WGC frames are drained
+// to the newest available frame, while this non-blocking event-query gate stops
+// the app from building an unbounded GPU command backlog when reconstruction is
+// slower than the game. It never waits for the GPU on the CPU thread.
+class GpuFrameGate {
+    struct Slot {
+        com_ptr<ID3D11Query> complete;
+        bool pending{};
+    };
+    std::array<Slot, 1> slots_{};
+    int active_{-1};
+    size_t next_{};
+public:
+    void initialize(ID3D11Device* device) {
+        D3D11_QUERY_DESC desc{D3D11_QUERY_EVENT, 0};
+        for (auto& slot : slots_)
+            if (!slot.complete) check_hresult(device->CreateQuery(&desc, slot.complete.put()));
+    }
+
+    void poll(ID3D11DeviceContext* context) {
+        if (!context) return;
+        for (auto& slot : slots_) {
+            if (!slot.pending) continue;
+            BOOL complete = FALSE;
+            const HRESULT hr = context->GetData(slot.complete.get(), &complete, sizeof complete,
+                D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            if (SUCCEEDED(hr) && complete) slot.pending = false;
+            else if (FAILED(hr)) slot.pending = false; // Device-removal errors are handled by the next D3D call.
+        }
+    }
+
+    bool tryBegin(ID3D11DeviceContext* context) {
+        if (active_ >= 0) return false;
+        poll(context);
+        for (size_t n = 0; n < slots_.size(); ++n) {
+            const size_t i = (next_ + n) % slots_.size();
+            if (!slots_[i].pending) {
+                active_ = static_cast<int>(i);
+                next_ = (i + 1) % slots_.size();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void submit(ID3D11DeviceContext* context) {
+        if (active_ < 0 || !context) return;
+        auto& slot = slots_[static_cast<size_t>(active_)];
+        context->End(slot.complete.get());
+        slot.pending = true;
+        active_ = -1;
+    }
+
+    void cancel() { active_ = -1; }
+    unsigned pendingCount() const {
+        return static_cast<unsigned>(slots_[0].pending) + static_cast<unsigned>(slots_[1].pending);
     }
 };
 
@@ -163,14 +233,18 @@ HWND resBox, fpsBox, themeBox, learnBox, learnStatus;
 com_ptr<ID3D11ComputeShader> h1, h2, h3, learnShader;
 RECT orig;
 bool resized, dirty;
-UINT monitorRefreshHz;
 int captures, processedFrames, shown, hudW, hudH;
 HANDLE frameEvent;
 HBRUSH uiBrush;
 bool darkTheme = true;
 std::wstring settingsFile;
 GpuProfiler gpuProfiler;
+GpuFrameGate gpuFrameGate;
 aua1::OnlineLearner onlineLearner;
+LARGE_INTEGER qpcFrequency{};
+double captureAgeMs{}, captureIntervalMs{}, cpuSubmitMs{};
+int captureStaleDrops{}, gpuBusyDrops{}, presentBusyDrops{};
+int64_t lastCaptureTime100ns{};
 constexpr UINT kLearnIntervalFrames = 120;
 struct LearningReadbackSlot {
     com_ptr<ID3D11Texture2D> staging;
@@ -194,7 +268,6 @@ com_ptr<ID3D11SamplerState> sampler;
 wdx::Direct3D11::IDirect3DDevice rtDev{nullptr};
 cap::Direct3D11CaptureFramePool pool{nullptr};
 cap::GraphicsCaptureSession session{nullptr};
-cap::Direct3D11CaptureFrame pendingFrame{nullptr};
 winrt::Windows::Graphics::SizeInt32 poolSize;
 Tex cur, prev, mv, f0, f1, res, hist[2], icon, fa, fb, hud;
 int W, H, DW, DH, VX, VY, hi;
@@ -206,6 +279,41 @@ ULONGLONG tick0;
 
 void run(ID3D11ComputeShader* cs, std::initializer_list<ID3D11ShaderResourceView*> in,
          ID3D11UnorderedAccessView* o0, ID3D11UnorderedAccessView* o1, int w, int h);
+
+void updateCaptureTiming(cap::Direct3D11CaptureFrame const& frame) {
+    const int64_t timestamp100ns = frame.SystemRelativeTime().count();
+    if (timestamp100ns <= 0 || qpcFrequency.QuadPart <= 0) return;
+
+    if (lastCaptureTime100ns > 0 && timestamp100ns > lastCaptureTime100ns) {
+        const double interval = double(timestamp100ns - lastCaptureTime100ns) * 0.0001;
+        // Ignore discontinuities caused by resize, suspend, or device changes.
+        if (interval >= 0.1 && interval <= 1000.0)
+            captureIntervalMs = captureIntervalMs > 0.0
+                ? captureIntervalMs * 0.85 + interval * 0.15 : interval;
+    }
+    lastCaptureTime100ns = timestamp100ns;
+
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    // WinRT TimeSpan uses 100 ns units; SystemRelativeTime is the compositor's QPC time.
+    const long double frameQpc = static_cast<long double>(timestamp100ns) *
+        static_cast<long double>(qpcFrequency.QuadPart) / 10000000.0L;
+    const long double delta = static_cast<long double>(now.QuadPart) - frameQpc;
+    captureAgeMs = std::clamp(double(delta * 1000.0L / qpcFrequency.QuadPart), 0.0, 10000.0);
+}
+
+bool isSelectedGameForeground() {
+    const HWND foreground = GetForegroundWindow();
+    if (!foreground || !IsWindow(game) || IsIconic(game)) return false;
+    if (foreground == game || GetAncestor(foreground, GA_ROOTOWNER) == game) return true;
+
+    // Games often create owned popups/launcher-owned UI windows. Treat another
+    // top-level window from the same game process as part of the selected app.
+    DWORD gamePid = 0, foregroundPid = 0;
+    GetWindowThreadProcessId(game, &gamePid);
+    GetWindowThreadProcessId(foreground, &foregroundPid);
+    return gamePid != 0 && gamePid == foregroundPid;
+}
 
 Tex make(int w, int h, DXGI_FORMAT f, bool uav = true, const void* init = nullptr, int slices = 1) {
     Tex r;
@@ -459,6 +567,7 @@ void fitGame(int mode) {
 }
 
 void stop() {
+    gpuFrameGate.cancel();
     onlineLearner.stop();
     releaseLearningTargets();
     if (resized && IsWindow(game))
@@ -468,7 +577,6 @@ void stop() {
     if (session) session.Close();
     if (pool) pool.Close();
     session = nullptr; pool = nullptr;
-    pendingFrame = nullptr;
     ClipCursor(nullptr);
     MagShowSystemCursor(TRUE);
     if (overlay) DestroyWindow(overlay);
@@ -494,6 +602,12 @@ void start() {
         D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
         check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             &fl, 1, D3D11_SDK_VERSION, dev.put(), nullptr, ctx.put()));
+        // CreateFreeThreaded dispatches frame-pool work on an internal worker thread.
+        // D3D11 immediate contexts are single-threaded by default; enable the
+        // driver's critical-section protection before handing this device to WGC.
+        com_ptr<ID3D11Multithread> multithreadContext;
+        check_hresult(ctx->QueryInterface(IID_PPV_ARGS(multithreadContext.put())));
+        multithreadContext->SetMultithreadProtected(TRUE);
         check_hresult(dev->CreateComputeShader(g_cs_motion, sizeof g_cs_motion, nullptr, motion.put()));
         check_hresult(dev->CreateComputeShader(g_cs_conv1, sizeof g_cs_conv1, nullptr, conv1.put()));
         check_hresult(dev->CreateComputeShader(g_cs_conv2, sizeof g_cs_conv2, nullptr, conv2.put()));
@@ -521,6 +635,7 @@ void start() {
         sd.MinLOD = 0.0f; sd.MaxLOD = 3.402823466e+38F;
         check_hresult(dev->CreateSamplerState(&sd, sampler.put()));
         gpuProfiler.initialize(dev.get());
+        gpuFrameGate.initialize(dev.get());
 
         com_ptr<::IInspectable> insp;
         check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dev.as<IDXGIDevice>().get(), insp.put()));
@@ -531,10 +646,6 @@ void start() {
     mi.cbSize = sizeof mi;
     GetMonitorInfoW(MonitorFromWindow(game, MONITOR_DEFAULTTONEAREST), reinterpret_cast<MONITORINFO*>(&mi));
     mon = mi.rcMonitor;
-    DEVMODEW displayMode{};
-    displayMode.dmSize = sizeof displayMode;
-    monitorRefreshHz = EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &displayMode)
-        ? displayMode.dmDisplayFrequency : 0;
     fitGame(sel(resBox));
     const int mw = mon.right - mon.left, mh = mon.bottom - mon.top;
     overlay = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -545,17 +656,28 @@ void start() {
     check_hresult(dev.as<IDXGIDevice>()->GetAdapter(ad.put()));
     com_ptr<IDXGIFactory2> fac;
     check_hresult(ad->GetParent(IID_PPV_ARGS(fac.put())));
-    // The overlay deliberately does not run its own VSync clock. Game VSync
-    // controls the source cadence; the overlay submits the newest captured frame
-    // with SyncInterval=0 so a second, independent refresh wait cannot create
-    // uneven frame pacing in games with different presentation schedules.
-    constexpr UINT swapFlags = 0;
+    // The overlay does not impose a second VSync clock. Use a waitable flip-model
+    // chain with a one-frame presentation queue when supported, then fall back to
+    // the ordinary flip chain for drivers/windows that reject the optional flag.
     DXGI_SWAP_CHAIN_DESC1 sc{UINT(mw), UINT(mh), DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, {1, 0},
         DXGI_USAGE_RENDER_TARGET_OUTPUT, 2, DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-        DXGI_ALPHA_MODE_IGNORE, swapFlags};
+        DXGI_ALPHA_MODE_IGNORE, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
     com_ptr<IDXGISwapChain1> s1;
-    check_hresult(fac->CreateSwapChainForHwnd(dev.get(), overlay, &sc, nullptr, nullptr, s1.put()));
+    HRESULT swapHr = fac->CreateSwapChainForHwnd(dev.get(), overlay, &sc, nullptr, nullptr, s1.put());
+    const bool waitableSwapChain = SUCCEEDED(swapHr);
+    if (FAILED(swapHr)) {
+        sc.Flags = 0;
+        check_hresult(fac->CreateSwapChainForHwnd(dev.get(), overlay, &sc, nullptr, nullptr, s1.put()));
+    }
     chain = s1;
+    if (waitableSwapChain) {
+        auto chain2 = chain.as<IDXGISwapChain2>();
+        if (chain2) {
+            // Do not wait on this handle: the non-blocking GPU gate below controls
+            // work submission, and Present(DO_NOT_WAIT) handles compositor pressure.
+            chain2->SetMaximumFrameLatency(1);
+        }
+    }
     com_ptr<ID3D11Texture2D> back;
     check_hresult(chain->GetBuffer(0, IID_PPV_ARGS(back.put())));
     check_hresult(dev->CreateRenderTargetView(back.get(), nullptr, rtv.put()));
@@ -569,10 +691,11 @@ void start() {
     session = pool.CreateCaptureSession(item);
     session.IsCursorCaptureEnabled(false);
     try { session.IsBorderRequired(false); } catch (...) {}
-    try { session.MinUpdateInterval(std::chrono::milliseconds(1)); } catch (...) {}
-    pendingFrame = nullptr;
     session.StartCapture();
     W = H = captures = processedFrames = shown = 0;
+    captureStaleDrops = gpuBusyDrops = presentBusyDrops = 0;
+    captureAgeMs = captureIntervalMs = cpuSubmitMs = 0.0;
+    lastCaptureTime100ns = 0;
     outputInvalid = true;
     hidden = false;
     captureHistoryReady = historyValid = false;
@@ -620,10 +743,38 @@ bool process(cap::Direct3D11CaptureFrame const& frame) {
     auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
     check_hresult(access->GetInterface(IID_PPV_ARGS(tex.put())));
     D3D11_TEXTURE2D_DESC d; tex->GetDesc(&d);
-    RECT wr{}; DwmGetWindowAttribute(game, DWMWA_EXTENDED_FRAME_BOUNDS, &wr, sizeof wr);
-    const int x = std::max(0L, client.left - wr.left), y = std::max(0L, client.top - wr.top);
-    const int w = std::min<int>(client.right - client.left, int(d.Width) - x);
-    const int h = std::min<int>(client.bottom - client.top, int(d.Height) - y);
+    RECT dwmBounds{}, windowBounds{};
+    const bool haveDwmBounds = SUCCEEDED(DwmGetWindowAttribute(
+        game, DWMWA_EXTENDED_FRAME_BOUNDS, &dwmBounds, sizeof dwmBounds));
+    const bool haveWindowBounds = GetWindowRect(game, &windowBounds) != FALSE;
+    const int clientWidth = client.right - client.left;
+    const int clientHeight = client.bottom - client.top;
+
+    // WGC normally returns the full window surface, but some window styles and
+    // capture paths expose only the client area. Choose the origin whose dimensions
+    // match the actual D3D texture instead of blindly assuming DWM frame bounds.
+    int x = 0, y = 0;
+    const bool textureIsClient = int(d.Width) == clientWidth && int(d.Height) == clientHeight;
+    if (!textureIsClient) {
+        auto matchesTexture = [&](RECT const& bounds) {
+            return bounds.right > bounds.left && bounds.bottom > bounds.top &&
+                bounds.right - bounds.left == LONG(d.Width) &&
+                bounds.bottom - bounds.top == LONG(d.Height);
+        };
+        RECT const* sourceBounds = nullptr;
+        if (haveDwmBounds && matchesTexture(dwmBounds)) sourceBounds = &dwmBounds;
+        else if (haveWindowBounds && matchesTexture(windowBounds)) sourceBounds = &windowBounds;
+        else if (haveDwmBounds) sourceBounds = &dwmBounds;
+        else if (haveWindowBounds) sourceBounds = &windowBounds;
+        if (!sourceBounds) {
+            outputInvalid = true;
+            return false;
+        }
+        x = std::max(0L, client.left - sourceBounds->left);
+        y = std::max(0L, client.top - sourceBounds->top);
+    }
+    const int w = std::min<int>(clientWidth, int(d.Width) - x);
+    const int h = std::min<int>(clientHeight, int(d.Height) - y);
     if (w < 16 || h < 16) {
         outputInvalid = true;
         return false;
@@ -711,7 +862,7 @@ bool process(cap::Direct3D11CaptureFrame const& frame) {
     return true;
 }
 
-void present(bool cursorOn) {
+bool present(bool cursorOn) {
     if (!gpuProfiler.active()) gpuProfiler.beginFrame(ctx.get());
     gpuProfiler.beginStage(ctx.get(), GpuStage::Presentation);
     const float black[4]{0, 0, 0, 1};
@@ -756,12 +907,18 @@ void present(bool cursorOn) {
     ctx->OMSetBlendState(nullptr, nullptr, ~0u);
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
     gpuProfiler.endStage(ctx.get(), GpuStage::Presentation);
-    // Present the most recent overlay frame without imposing a second VSync.
-    // No ALLOW_TEARING flag is requested: the windowed desktop compositor
-    // remains responsible for composing the transparent overlay.
-    check_hresult(chain->Present(0, 0));
+    // Submit immediately without blocking the game thread on another VSync.
+    // DXGI_ERROR_WAS_STILL_DRAWING is a dropped overlay update, not a fatal error.
+    const HRESULT presentHr = chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+    gpuFrameGate.submit(ctx.get());
     gpuProfiler.endFrame(ctx.get());
-    shown++;
+    if (presentHr == DXGI_ERROR_WAS_STILL_DRAWING) {
+        ++presentBusyDrops;
+        return false;
+    }
+    check_hresult(presentHr);
+    ++shown;
+    return true;
 }
 
 void drawHud(const wchar_t* text) {
@@ -794,7 +951,7 @@ void tick() {
     gpuProfiler.poll(ctx.get());
     pollLearningReadbacks();
     if (!IsWindow(game)) return stop();
-    if (GetForegroundWindow() != game || IsIconic(game)) {
+    if (!isSelectedGameForeground()) {
         if (!hidden) {
             ShowWindow(overlay, SW_HIDE);
             ClipCursor(nullptr);
@@ -803,25 +960,22 @@ void tick() {
             captureHistoryReady = false;
             historyValid = false;
             outputInvalid = true;
-            pendingFrame = nullptr; // never replay a frame captured before focus loss
         }
         while (pool.TryGetNextFrame()) {}
-        MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
-        return;
+        return; // outer loop's 50 ms timeout checks for focus returning
     }
     if (hidden || !IsWindowVisible(overlay)) { ShowWindow(overlay, SW_SHOWNA); hidden = false; }
     GetClientRect(game, &client);
     MapWindowPoints(game, nullptr, (POINT*)&client, 2);
     if (W && (client.right - client.left != W || client.bottom - client.top != H))
         outputInvalid = true;
-    // First wait for capture readiness and collect the newest WGC frame. The DXGI
-    // latency handle is then waited before any GPU copy/compute/draw work begins.
-    WaitForSingleObject(frameEvent, 4);
-    cap::Direct3D11CaptureFrame frame = pendingFrame;
-    pendingFrame = nullptr;
+    // The outer message loop wakes on the WGC frame event (or a 50 ms focus
+    // watchdog). Drain to the newest frame and count intentionally superseded ones.
+    cap::Direct3D11CaptureFrame frame{nullptr};
     while (auto f = pool.TryGetNextFrame()) {
+        if (frame) ++captureStaleDrops;
         frame = f;
-        captures++;
+        ++captures;
     }
 
     CURSORINFO ci{sizeof ci};
@@ -833,19 +987,37 @@ void tick() {
     MagShowSystemCursor(FALSE);
 
     if (frame || (W && (moved || dirty))) {
-        // Do not wait for an overlay-specific vblank/frame-latency object here.
-        // A newer capture may have arrived while other work was in progress.
-        while (auto f = pool.TryGetNextFrame()) {
-            frame = f;
-            captures++;
-        }
-        if (on && cursorChanged) loadCursor(ci.hCursor);
-        lastCursor = on ? ci.hCursor : nullptr;
-        lastPos = ci.ptScreenPos;
-        const bool outputReady = frame ? process(frame) : true;
-        if (W && outputReady && !outputInvalid) {
-            present(on);
-            dirty = false;
+        // If the GPU is still working on the previous AUA1 frame, discard this
+        // newest capture rather than building latency in an internal queue.
+        if (gpuFrameGate.tryBegin(ctx.get())) {
+            LARGE_INTEGER submitStart{}, submitEnd{};
+            QueryPerformanceCounter(&submitStart);
+            const bool hasNewCapture = static_cast<bool>(frame);
+            if (hasNewCapture) updateCaptureTiming(frame);
+            if (on && cursorChanged) loadCursor(ci.hCursor);
+
+            const bool outputReady = hasNewCapture ? process(frame) : true;
+            if (W && outputReady && !outputInvalid) {
+                if (present(on)) {
+                    lastCursor = on ? ci.hCursor : nullptr;
+                    lastPos = ci.ptScreenPos;
+                    dirty = false;
+                } else {
+                    // A non-blocking Present can be refused while DXGI is busy.
+                    // Retry the current latest image/cursor on the next loop.
+                    dirty = true;
+                }
+            } else {
+                gpuFrameGate.cancel();
+            }
+            QueryPerformanceCounter(&submitEnd);
+            if (qpcFrequency.QuadPart > 0)
+                cpuSubmitMs = double(submitEnd.QuadPart - submitStart.QuadPart) *
+                    1000.0 / double(qpcFrequency.QuadPart);
+        } else {
+            if (frame) ++gpuBusyDrops;
+            // Keep cursor/dirty state pending until a GPU slot becomes available.
+            if (moved || dirty) dirty = true;
         }
     }
 
@@ -855,13 +1027,14 @@ void tick() {
         const double processFps = processedFrames * 1000.0 / ms;
         const double displayFps = shown * 1000.0 / ms;
         const wchar_t* names[]{L"Desligada", L"Leve", L"Alta"};
-        wchar_t t[256];
-        swprintf_s(t, 256,
-            L"Captura %.0f | IA %.0f | Present %.0f FPS | Monitor %u Hz\n%dx%d -> %dx%d | IA %ls | Overlay sem VSync próprio\nGPU ms: captura %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f",
-            captureFps, processFps, displayFps, monitorRefreshHz, W, H, DW, DH, names[sel(aiBox)],
+        wchar_t t[512];
+        swprintf_s(t, 512,
+            L"Captura %.0f (intervalo %.1f ms, idade %.1f ms) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | fila GPU %u/1 | descartes captura %d / GPU %d / Present %d\nGPU ms (amostra 1/4): captura %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f | CPU envio %.2f ms",
+            captureFps, captureIntervalMs, captureAgeMs, processFps, displayFps,
+            W, H, DW, DH, names[sel(aiBox)], gpuFrameGate.pendingCount(), captureStaleDrops, gpuBusyDrops, presentBusyDrops,
             gpuProfiler.milliseconds(GpuStage::Capture), gpuProfiler.milliseconds(GpuStage::Motion),
             gpuProfiler.milliseconds(GpuStage::Neural), gpuProfiler.milliseconds(GpuStage::Composite),
-            gpuProfiler.milliseconds(GpuStage::Presentation));
+            gpuProfiler.milliseconds(GpuStage::Presentation), cpuSubmitMs);
         SetWindowTextW(status, t);
         if (onlineLearner.running()) {
             wchar_t learnerText[192]{};
@@ -873,12 +1046,13 @@ void tick() {
             SetWindowTextW(learnStatus, L"ML online: desligado (aprendizado opcional)");
         }
         if (sel(fpsBox) == 1)
-            swprintf_s(t, 256, L"Captura %.0f | IA %.0f | Present %.0f FPS", captureFps, processFps, displayFps);
+            swprintf_s(t, 512, L"Cap %.0f/s | IA proc. %.0f/s | Envios %.0f/s", captureFps, processFps, displayFps);
         if (sel(fpsBox) > 0) {
             drawHud(t);
             dirty = true; // refresh the optional FPS overlay only when enabled
         }
         captures = processedFrames = shown = 0;
+        captureStaleDrops = gpuBusyDrops = presentBusyDrops = 0;
         tick0 = GetTickCount64();
     }
 }
@@ -946,7 +1120,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     MagInitialize();
+    QueryPerformanceFrequency(&qpcFrequency);
     frameEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!frameEvent) {
+        MessageBoxW(nullptr, L"Não foi possível criar o evento de captura do AUA1.", L"AUA1", MB_ICONERROR);
+        return 1;
+    }
     initSettingsPath();
     uiBrush = CreateSolidBrush(RGB(25, 28, 34));
     WNDCLASSW wc{};
@@ -992,7 +1171,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     learnBox = ctl(L"BUTTON", L"Machine Learning online (beta)", BS_AUTOCHECKBOX, 105, 265, 250, 24, 7);
     learnStatus = ctl(L"STATIC", L"ML online: desligado (aprendizado opcional)", 0, 12, 291, 398, 22, 0);
     startBtn = ctl(L"BUTTON", L"Iniciar", 0, 12, 320, 398, 36, 2);
-    status = ctl(L"STATIC", L"Deixe o jogo em modo janela e clique em Iniciar.", 0, 12, 365, 398, 72, 0);
+    status = ctl(L"STATIC", L"Use janela ou sem bordas. Tela cheia exclusiva, anticheat e captura protegida podem bloquear a captura. Clique em Iniciar.", 0, 12, 365, 398, 72, 0);
     loadSettings();
     applyTheme();
     RegisterHotKey(ui, 1, MOD_CONTROL | MOD_ALT, 'S');
@@ -1004,12 +1183,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
                 MagUninitialize();
+                if (frameEvent) CloseHandle(frameEvent);
                 if (uiBrush) DeleteObject(uiBrush);
                 return 0;
             }
             TranslateMessage(&msg); DispatchMessageW(&msg);
         }
         if (!overlay) { WaitMessage(); continue; }
+        HANDLE waitHandles[]{frameEvent};
+        MsgWaitForMultipleObjects(1, waitHandles, FALSE, 50, QS_ALLINPUT);
         try { tick(); }
         catch (winrt::hresult_error const& e) { stop(); MessageBoxW(ui, e.message().c_str(), L"AUA1", MB_ICONERROR); }
     }

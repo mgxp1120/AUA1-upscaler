@@ -45,8 +45,11 @@ if __name__ == "__main__":
 class OverlayPacingTests(unittest.TestCase):
     def test_overlay_does_not_impose_a_second_vsync_clock(self):
         main = (ROOT / "src" / "main.cpp").read_text(encoding="utf-8")
-        self.assertIn("chain->Present(0, 0)", main)
+        self.assertIn("chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT)", main)
+        self.assertIn("DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT", main)
+        self.assertIn("SetMaximumFrameLatency(1)", main)
+        self.assertIn("gpuFrameGate.tryBegin(ctx.get())", main)
+        self.assertIn("D3D11_ASYNC_GETDATA_DONOTFLUSH", main)
         self.assertNotIn("GetFrameLatencyWaitableObject", main)
-        self.assertNotIn("DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT", main)
         self.assertNotIn("Present(syncToVBlank", main)
         self.assertIn("⚠️ Recomendado: ativar o VSync dentro do jogo.", main)

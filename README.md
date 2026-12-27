@@ -8,17 +8,21 @@ Upscaler externo para jogos em janela, com captura por Windows Graphics Capture 
 
 Quando IA e Temporal estão desligados, o aplicativo usa o caminho direto de pixel shader e evita os passes compute de reconstrução e composição.
 
-## Alterações desta revisão
+## Compatibilidade e cadência (revisão atual)
 
-- O AUA1 não possui VSync próprio: removeu-se a espera pela latência da swap chain e o `Present(1)` do overlay. O overlay usa `Present(0, 0)` e entrega a captura mais recente ao compositor do Windows, evitando impor uma segunda cadência independente da do jogo.
-- A interface mostra o aviso **“⚠️ Recomendado: ativar o VSync dentro do jogo.”** O AUA1 não altera a configuração de VSync do jogo; o ajuste deve ser feito nas opções gráficas do próprio jogo.
-- A frequência nominal do monitor é consultada pelo Windows e exibida no painel.
-- O contador separa frames retirados da fila de captura, frames processados e chamadas `Present` concluídas. Esta última taxa é de submissões bem-sucedidas à swap chain, não uma leitura de scanout físico do monitor. Consultas timestamp assíncronas mostram o custo GPU de cópia, movimento, inferência, composição e desenho do overlay sem bloquear o caminho normal. A etapa de desenho termina antes de `Present`: não representa o tempo de scanout nem o atraso total de exibição.
-- A interface ganhou tema escuro/claro e salva as principais preferências em `%LOCALAPPDATA%\\AUA1\\settings.ini`.
-- O CMake procura o FXC no Windows SDK e apresenta uma mensagem explícita quando o compilador HLSL não está instalado.
-- Os pesos Leve e Alta receberam fine-tuning controlado, mantendo as arquiteturas HLSL/D3D11 existentes. O treinador avançado gera candidatos e só promove pesos com melhoria na validação.
-- A inferência ganhou proteção adicional para contornos finos e estruturas HUD-like; é uma heurística de borda, não um detector semântico.
-- Foi adicionado um downloader de referências abertas 1080p, 1440p e alta resolução, com manifesto e atribuição por imagem.
+- O overlay não força um VSync separado. Usa `Present(0, DXGI_PRESENT_DO_NOT_WAIT)` e não bloqueia a thread principal esperando a GPU; `DXGI_ERROR_WAS_STILL_DRAWING` é tratado como frame descartado.
+- Quando suportado pelo driver, a swap chain flip-model usa `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` e limite de latência de 1 frame. Se a criação com esse sinalizador falhar, o aplicativo tenta a swap chain sem ele.
+- Um gate de uma consulta `D3D11_QUERY_EVENT` limita a um único frame pendente o trabalho do AUA1 na GPU. Quando a GPU está atrasada, o app descarta capturas novas em vez de enfileirar quadros antigos. Isso prioriza baixa latência e cadência previsível; em uma GPU lenta, a taxa de frames processados pode ficar abaixo da taxa de captura.
+- O painel mostra intervalo dos frames do compositor, idade da captura, fila GPU ocupada, descartes por captura substituída/pressão GPU/Present e tempo CPU de submissão. O contador `Present` conta submissões aceitas, não mede quantos quadros o monitor realmente exibiu.
+- A leitura de timestamp usa `Direct3D11CaptureFrame.SystemRelativeTime`; a captura continua baseada em Windows Graphics Capture (WGC). A detecção de foco também aceita popups/janelas do mesmo processo do jogo.
+- Como a frame pool usa `CreateFreeThreaded`, o contexto imediato D3D11 agora ativa `ID3D11Multithread::SetMultithreadProtected(TRUE)` antes do compartilhamento com WGC. O loop espera o evento de captura ou mensagens da UI (watchdog de 50 ms), e o profiler GPU amostra 1 em cada 4 frames.
+- A interface mostra o aviso **“⚠️ Recomendado: ativar o VSync dentro do jogo.”** O overlay não altera o VSync do jogo.
+
+## Limites de compatibilidade
+
+Use o jogo em **janela** ou **janela sem bordas**. Tela cheia exclusiva pode não ser capturável pelo WGC; conteúdo protegido, certos anti-cheats, janelas elevadas com permissões diferentes e caminhos específicos do driver também podem bloquear ou limitar a captura. Portanto, compatibilidade com literalmente qualquer jogo não pode ser garantida por uma captura externa por janela. Se o jogo não expuser frames à API de captura, o AUA1 precisa de outro método de integração, não de mais ajustes de VSync.
+
+O gate GPU não torna a IA mais rápida: ele evita que atraso vire uma fila longa. Com IA Alta em uma RX 560, se o painel mostrar descartes GPU frequentes, o processamento está acima do orçamento de tempo disponível; use Leve, diminua a resolução interna do jogo ou desligue Temporal/ML durante o diagnóstico.
 
 ## Compilar
 
@@ -33,7 +37,7 @@ Também é possível enviar o repositório ao GitHub e baixar o artefato `AUA1` 
 
 ## Usar
 
-1. Abra o jogo em modo janela, em resolução inferior à do monitor (por exemplo, 1280×720 em um monitor 1920×1080).
+1. Abra o jogo em modo janela ou janela sem bordas, em resolução inferior à do monitor (por exemplo, 1280×720 em um monitor 1920×1080). Evite tela cheia exclusiva.
 2. Abra `AUA1.exe`, selecione a janela e clique em **Iniciar**.
 3. `Ctrl+Alt+A` alterna o modo de IA. `Ctrl+Alt+S` encerra a captura.
 4. Para testar o aprendizado, marque **Machine Learning online (beta)** antes de iniciar. Use IA Leve ou Alta para que os controles aprendidos afetem a reconstrução; o controle temporal só tem efeito quando Temporal também está ativado.
@@ -82,12 +86,16 @@ O ajuste local foi feito em CPU usando 20 imagens fotográficas/texturais de `sc
 
 O fluxo de treino usa referências HR, degradações variadas e validação separada. Isso segue princípios gerais usados em super-resolução moderna. Uma integração nativa como DLSS também pode receber vetores de movimento reais, jitter subpixel, histórico de frames e outras informações internas do motor; um overlay externo que captura apenas a janela não tem acesso garantido a esses dados. O AUA1 estima movimento a partir dos pixels capturados, então não é uma implementação equivalente ao DLSS. Referências técnicas: [NVIDIA — DLSS 2.0 Under the Hood](https://www.nvidia.com/en-us/geforce/news/dlss2-ai-game-performance/), [NVIDIA — How DLSS works](https://www.nvidia.com/en-us/geforce/technologies/dlss/), [ICCV — Efficient Neural Supersampling on a Novel Gaming Dataset](https://openaccess.thecvf.com/content/ICCV2023/papers/Mercier_Efficient_Neural_Supersampling_on_a_Novel_Gaming_Dataset_ICCV_2023_paper.pdf).
 
+
+- Como a captura usa `CreateFreeThreaded`, o contexto imediato D3D11 recebe `ID3D11Multithread::SetMultithreadProtected(TRUE)` antes de ser compartilhado com o Windows Graphics Capture. O custo extra de proteção é intencional para evitar acessos concorrentes sem sincronização.
+- O loop principal aguarda o evento de frame WGC e mensagens da interface, com watchdog de 50 ms para foco, em vez de ficar repetindo espera de 4 ms. O profiling GPU é amostrado em 1 de cada 4 frames.
+
 ## Limitações conhecidas
 
 - A rede embarcada reconstrói resíduos de luminância; mira e HUD recebem maior atenção no treinamento por padrões locais sintéticos, mas ela não é uma rede de segmentação ou classificação semântica de HUD/personagens/cenários.
 - Não há vetores de movimento fornecidos pelos jogos. A estimativa temporal é aproximada e pode falhar em cortes, movimentos rápidos e mudanças fortes de iluminação.
 - O dataset baixado não é embutido no repositório por questões de licença/tamanho. O ajuste aplicado neste pacote usou imagens fotográficas de demonstração e HUD sintético; a validação em screenshots de jogos reais ainda é necessária.
-- O FPS e a fluidez reais precisam ser medidos no Windows, no jogo e na GPU de destino. A taxa `Present` conta chamadas bem-sucedidas à swap chain. As consultas timestamp medem tempo de execução GPU por etapa (a etapa Captura mede a cópia de textura, não a espera WGC; Desenho termina antes de `Present`), mas o painel não calcula latência total de ponta a ponta nem tempo físico de scanout. Não foram inventados benchmarks.
+- O FPS e a fluidez reais precisam ser medidos no Windows, no jogo e na GPU de destino. `Present` conta submissões aceitas pela swap chain, não scanout físico. O painel mede idade/intervalo de captura e GPU por etapa, mas não mede latência total até o pixel do monitor.
 - HDR e tela cheia exclusiva não são suportados.
 
 ## Validação

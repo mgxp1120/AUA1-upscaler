@@ -8,9 +8,12 @@ COMPILAÇÃO
 3. Ou envie o repositório ao GitHub e baixe o artefato AUA1 no workflow Actions/build.
 
 ALTERAÇÕES INCLUÍDAS
-- Removido VSync próprio do overlay: sem espera no frame-latency waitable object e sem `Present(1)`; apresentação com `Present(0, 0)` para evitar uma segunda cadência independente do jogo.
+- O overlay não força VSync próprio. Apresenta com `Present(0, DXGI_PRESENT_DO_NOT_WAIT)` e não bloqueia quando o DXGI está ocupado.
 - Aviso na interface: "⚠️ Recomendado: ativar o VSync dentro do jogo." O AUA1 não altera o VSync do jogo.
-- Frequência nominal do monitor, contadores separados de captura/processamento/Present e consultas timestamp não bloqueantes para cópia, movimento, IA, composição e desenho.
+- Swap chain flip-model com limite de latência de 1 frame quando suportado, mais fallback sem o sinalizador opcional.
+- Gate de uma consulta GPU não bloqueante; se a GPU atrasar, o AUA1 descarta capturas em vez de acumular frames velhos.
+- Diagnóstico de intervalo/idade da captura WGC, fila GPU, descartes por captura substituída/GPU/Present, CPU de submissão e timestamps GPU por etapa (amostragem 1/4).
+- Contexto imediato D3D11 protegido para o frame pool `CreateFreeThreaded`; loop orientado ao evento WGC/mensagens, com watchdog de foco de 50 ms.
 - Tema escuro/claro e persistência de configurações em %LOCALAPPDATA%\AUA1\settings.ini.
 - Busca mais robusta do FXC no CMake.
 - Fine-tuning dos pesos Leve/Alta, mantendo os formatos e a topologia HLSL existentes.
@@ -33,6 +36,7 @@ TREINO OPCIONAL NO PC
 VALIDAÇÃO PENDENTE
 - Este ambiente não dispõe de MSVC, Windows SDK/FXC ou uma sessão DXGI real.
 - A compilação final precisa ser verificada no GitHub Actions Windows.
+- WGC não garante captura de todos os jogos: tela cheia exclusiva, conteúdo protegido, alguns anti-cheats e diferenças de privilégios podem impedir a captura. O pacote não pode prometer compatibilidade universal.
 - O treino com screenshots reais de jogos, FPS, frame pacing, qualidade visual, temporal e VRAM precisam ser medidos no PC/jogo de destino. O ambiente desta edição não conseguiu baixar as referências externas; o downloader incluído faz essa etapa no PC com internet.
 - Não foram declarados ganhos de FPS ou qualidade que não tenham sido medidos.
 
