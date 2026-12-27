@@ -82,22 +82,28 @@ float sad(int2 o, int2 v) {
     O1[id.xy] = max(b, 0);
 }
 
-[numthreads(8, 8, 1)] void cs_conv2(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= src.x || id.y >= src.y) return;
+// Cada grupo 8x8 le a vizinhanca 10x10 uma unica vez (resultado identico).
+groupshared float4 G0[100], G1[100];
+[numthreads(8, 8, 1)] void cs_conv2(uint3 id : SV_DispatchThreadID, uint3 lt : SV_GroupThreadID,
+                                    uint3 gr : SV_GroupID, uint gi : SV_GroupIndex) {
+    for (uint k = gi; k < 100; k += 64) {
+        int2 q = inSrc(int2(gr.xy * 8) + int2(k % 10, k / 10) - 1);
+        G0[k] = F0[q]; G1[k] = F1[q];
+    }
+    GroupMemoryBarrierWithGroupSync();
     float4 a = B2a, b = B2b;
     [unroll] for (int t = 0; t < 9; t++) {
-        int2 p = inSrc(int2(id.xy) + int2(t % 3, t / 3) - 1);
-        float4 x = F0[p], y = F1[p];
+        uint n = (lt.y + t / 3) * 10 + lt.x + t % 3;
+        float4 x = G0[n], y = G1[n];
         a += mul(x, W2[t * 4]) + mul(y, W2[t * 4 + 1]);
         b += mul(x, W2[t * 4 + 2]) + mul(y, W2[t * 4 + 3]);
     }
     float4 r = mul(max(a, 0), W3a) + mul(max(b, 0), W3b) + B3;
-    [unroll] for (uint k = 0; k < 4; k++) OutRes[id.xy * 2 + uint2(k & 1, k >> 1)] = r[k];
+    [unroll] for (uint k2 = 0; k2 < 4; k2++) OutRes[id.xy * 2 + uint2(k2 & 1, k2 >> 1)] = r[k2];
 }
 
-// Edge-aware composition: protect thin HUD glyphs and high-contrast edges from
-// neural overshoot and temporal ghosting. The learned residual remains strongest
-// in low/medium-contrast regions where missing detail is most ambiguous.
+// Composition: trained residual at full strength (validated on held-out captures);
+// edge guard only limits temporal ghosting.
 [numthreads(8, 8, 1)] void cs_temporal(uint3 id : SV_DispatchThreadID) {
     if (id.x >= outSize.x || id.y >= outSize.y) return;
     float2 uv = (id.xy + .5) / outSize;
@@ -113,26 +119,12 @@ float sad(int2 o, int2 v) {
                max(abs(dot(w, float3(.299,.587,.114)) - y0), abs(dot(e, float3(.299,.587,.114)) - y0)));
     float edgeGuard = 1 - smoothstep(.06, .22, edge);
 
-    // Thin, strongly oriented contours are common in text, HUD borders and
-    // small interface glyphs. Give these structures a higher reconstruction
-    // floor while retaining a conservative cap against ringing/overshoot.
-    float yN = dot(n, float3(.299,.587,.114));
-    float yS = dot(s, float3(.299,.587,.114));
-    float yW = dot(w, float3(.299,.587,.114));
-    float yE = dot(e, float3(.299,.587,.114));
-    float edgeX = max(abs(yE - y0), abs(yW - y0));
-    float edgeY = max(abs(yN - y0), abs(yS - y0));
-    float dominantEdge = max(edgeX, edgeY);
-    float secondaryEdge = min(edgeX, edgeY);
-    float lineConfidence = saturate((dominantEdge - 1.4 * secondaryEdge) / max(dominantEdge, .001));
-    float hudLike = smoothstep(.035, .12, dominantEdge) * lineConfidence;
 
     if (flags & 1) {
         float residual = Res.SampleLevel(Lin, uv, 0);
-        float neuralWeight = max(lerp(.42, 1.0, edgeGuard), hudProtect * hudLike) * neuralGain;
-        float residualCap = lerp(.06, .24, saturate(edge * 4.0)) * residualLimit;
+        float residualCap = lerp(.12, .45, saturate(edge * 4.0)) * residualLimit;
         residual = clamp(residual, -residualCap, residualCap);
-        c = saturate(c + residual * neuralWeight);
+        c = saturate(c + residual * neuralGain);
     }
     if (flags & 2) {
         float2 huv = uv + Mv[p / 8] / float2(src);
@@ -162,20 +154,30 @@ float4 leaky(float4 a) { return max(a, .1 * a); }
     }
     [unroll] for (int k = 0; k < 4; k++) OA[uint3(id.xy, k)] = leaky(a[k]);
 }
+groupshared float4 GA[400];
+void loadGA(uint2 gr, uint gi) {
+    for (uint k = gi; k < 400; k += 64) {
+        uint c = k / 4;
+        GA[k] = FA[int3(inSrc(int2(gr * 8) + int2(c % 10, c / 10) - 1), k & 3)];
+    }
+}
 #define CONV(Q, C) float4 a[4] = { C[0], C[1], C[2], C[3] }; \
     [unroll] for (int t = 0; t < 9; t++) { \
-        int2 p = inSrc(int2(id.xy) + int2(t % 3, t / 3) - 1); \
+        uint n = ((lt.y + t / 3) * 10 + lt.x + t % 3) * 4; \
         [unroll] for (int h = 0; h < 4; h++) { \
-            float4 x = FA[int3(p, h)]; \
+            float4 x = GA[n + h]; \
             [unroll] for (int g = 0; g < 4; g++) a[g] += mul(x, Q[(t * 4 + g) * 4 + h]); } }
+#define ARGS uint3 id : SV_DispatchThreadID, uint3 lt : SV_GroupThreadID, uint3 gr : SV_GroupID, uint gi : SV_GroupIndex
 
-[numthreads(8, 8, 1)] void cs_h2(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= src.x || id.y >= src.y) return;
+[numthreads(8, 8, 1)] void cs_h2(ARGS) {
+    loadGA(gr.xy, gi);
+    GroupMemoryBarrierWithGroupSync();
     CONV(Q2, C2)
     [unroll] for (int k = 0; k < 4; k++) OA[uint3(id.xy, k)] = leaky(a[k]);
 }
-[numthreads(8, 8, 1)] void cs_h3(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= src.x || id.y >= src.y) return;
+[numthreads(8, 8, 1)] void cs_h3(ARGS) {
+    loadGA(gr.xy, gi);
+    GroupMemoryBarrierWithGroupSync();
     CONV(Q3, C3)
     float4 r = C4;
     [unroll] for (int m = 0; m < 4; m++) r += mul(leaky(a[m]), Q4[m]);

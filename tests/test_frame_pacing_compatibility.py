@@ -11,11 +11,11 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         cls.readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
     def test_gpu_work_submission_is_bounded_and_nonblocking(self):
-        self.assertIn("std::array<Slot, 1> slots_", self.main)
+        self.assertIn("std::array<Slot, 2> slots_", self.main)
         self.assertIn("context->GetData(slot.complete.get()", self.main)
         self.assertIn("D3D11_ASYNC_GETDATA_DONOTFLUSH", self.main)
         self.assertIn("gpuFrameGate.tryBegin(ctx.get())", self.main)
-        self.assertIn("if (frame) ++gpuBusyDrops", self.main)
+        self.assertIn("if (pendingFrame) ++gpuBusyDrops", self.main)
         self.assertNotIn("WaitForSingleObject(frameLatency", self.main)
 
     def test_overlay_presentation_is_nonblocking_and_latency_limited(self):
@@ -38,11 +38,11 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn("if (!active_) { frameAttempted_ = false; return; }", self.main)
 
     def test_message_loop_waits_for_capture_event_without_four_ms_spin(self):
-        self.assertIn("MsgWaitForMultipleObjects(1, waitHandles, FALSE, 50, QS_ALLINPUT)", self.main)
+        self.assertIn("MsgWaitForMultipleObjects(1, waitHandles, FALSE, (pendingFrame || dirty) ? 1 : 50, QS_ALLINPUT)", self.main)
         self.assertNotIn("WaitForSingleObject(frameEvent, 4)", self.main)
 
     def test_capture_coalescing_drops_are_counted_separately(self):
-        self.assertIn("if (frame) ++captureStaleDrops", self.main)
+        self.assertIn("if (pendingFrame) ++captureStaleDrops", self.main)
         self.assertIn("descartes captura %d / GPU %d / Present %d", self.main)
 
     def test_capture_timing_uses_wgc_compositor_timestamp(self):

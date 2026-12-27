@@ -1,6 +1,7 @@
 // AUA1 - AI Upscaling Anywhere 1 (optimized prototype)
 #define NOMINMAX
 #include <windows.h>
+#include <timeapi.h>
 #include <d3d11.h>
 #include <d3d11_4.h>
 #include <dxgi1_5.h>
@@ -39,6 +40,9 @@
 #include "vs_main.h"
 #include "ps_sharp.h"
 #include "ps_cursor.h"
+// Notebooks hibridos: usar a mesma GPU dedicada do jogo (evita copia entre GPUs).
+extern "C" { __declspec(dllexport) DWORD NvOptimusEnablement = 1;
+             __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1; }
 using winrt::com_ptr;
 using winrt::check_hresult;
 namespace cap = winrt::Windows::Graphics::Capture;
@@ -177,7 +181,7 @@ class GpuFrameGate {
         com_ptr<ID3D11Query> complete;
         bool pending{};
     };
-    std::array<Slot, 1> slots_{};
+    std::array<Slot, 2> slots_{};
     int active_{-1};
     size_t next_{};
 public:
@@ -197,6 +201,12 @@ public:
             if (SUCCEEDED(hr) && complete) slot.pending = false;
             else if (FAILED(hr)) slot.pending = false; // Device-removal errors are handled by the next D3D call.
         }
+    }
+
+    bool ready(ID3D11DeviceContext* context) {
+        poll(context);
+        for (auto& slot : slots_) if (!slot.pending) return true;
+        return false;
     }
 
     bool tryBegin(ID3D11DeviceContext* context) {
@@ -268,6 +278,22 @@ com_ptr<ID3D11SamplerState> sampler;
 wdx::Direct3D11::IDirect3DDevice rtDev{nullptr};
 cap::Direct3D11CaptureFramePool pool{nullptr};
 cap::GraphicsCaptureSession session{nullptr};
+cap::Direct3D11CaptureFrame pendingFrame{nullptr}; // quadro mais novo aguardando a GPU
+bool gotFrame, timerRaised;
+ULONGLONG startTick;
+
+// Sem isso, um jogo sem limite de FPS deixa o AUA1 no fim da fila da GPU.
+void raiseGpuPriority() {
+    using Fn = LONG(WINAPI*)(HANDLE, int);
+    if (HMODULE gdi = GetModuleHandleW(L"gdi32.dll"))
+        if (auto set = reinterpret_cast<Fn>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass")))
+            set(GetCurrentProcess(), 4); // HIGH; ignorado se o Windows negar
+    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+    if (auto dxgi = dev.try_as<IDXGIDevice1>()) {
+        dxgi->SetGPUThreadPriority(7);
+        dxgi->SetMaximumFrameLatency(1);
+    }
+}
 winrt::Windows::Graphics::SizeInt32 poolSize;
 Tex cur, prev, mv, f0, f1, res, hist[2], icon, fa, fb, hud;
 int W, H, DW, DH, VX, VY, hi;
@@ -577,6 +603,8 @@ void stop() {
     if (session) session.Close();
     if (pool) pool.Close();
     session = nullptr; pool = nullptr;
+    pendingFrame = nullptr; icon = Tex{}; lastCursor = nullptr; dirty = false;
+    if (timerRaised) { timeEndPeriod(1); timerRaised = false; }
     ClipCursor(nullptr);
     MagShowSystemCursor(TRUE);
     if (overlay) DestroyWindow(overlay);
@@ -586,6 +614,16 @@ void stop() {
         ctx->ClearState(); ctx->Flush();
     }
     SetWindowTextW(startBtn, L"Iniciar");
+}
+
+// Placa reiniciada (driver caiu/atualizou): descarta tudo para recriar no proximo Iniciar.
+void resetIfDeviceLost() {
+    if (!dev || SUCCEEDED(dev->GetDeviceRemovedReason())) return;
+    gpuProfiler = GpuProfiler{}; gpuFrameGate = GpuFrameGate{};
+    motion = nullptr; conv1 = nullptr; conv2 = nullptr; temporal = nullptr; learnShader = nullptr;
+    h1 = nullptr; h2 = nullptr; h3 = nullptr; vs = nullptr; psSharp = nullptr; psCursor = nullptr;
+    cbuf = nullptr; blend = nullptr; sampler = nullptr; rtDev = nullptr;
+    ctx = nullptr; dev = nullptr;
 }
 
 void start() {
@@ -634,6 +672,7 @@ void start() {
         sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
         sd.MinLOD = 0.0f; sd.MaxLOD = 3.402823466e+38F;
         check_hresult(dev->CreateSamplerState(&sd, sampler.put()));
+        raiseGpuPriority();
         gpuProfiler.initialize(dev.get());
         gpuFrameGate.initialize(dev.get());
 
@@ -686,12 +725,21 @@ void start() {
     auto interop = winrt::get_activation_factory<cap::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
     check_hresult(interop->CreateForWindow(game, winrt::guid_of<cap::GraphicsCaptureItem>(), winrt::put_abi(item)));
     poolSize = item.Size();
-    pool = cap::Direct3D11CaptureFramePool::CreateFreeThreaded(rtDev, FMT, 2, poolSize);
+    pool = cap::Direct3D11CaptureFramePool::CreateFreeThreaded(rtDev, FMT, 3, poolSize);
     pool.FrameArrived([](auto&&, auto&&) { SetEvent(frameEvent); });
     session = pool.CreateCaptureSession(item);
     session.IsCursorCaptureEnabled(false);
     try { session.IsBorderRequired(false); } catch (...) {}
+    // Windows 11 24H2+ limita a captura a ~60 FPS por padrao; libera monitores de 72 Hz ou mais.
+    try {
+        [](auto& s) {
+            if constexpr (requires { s.MinUpdateInterval(std::chrono::milliseconds(1)); })
+                s.MinUpdateInterval(std::chrono::milliseconds(1));
+        }(session);
+    } catch (...) {}
     session.StartCapture();
+    gotFrame = false; startTick = GetTickCount64();
+    timerRaised = timeBeginPeriod(1) == TIMERR_NOERROR;
     W = H = captures = processedFrames = shown = 0;
     captureStaleDrops = gpuBusyDrops = presentBusyDrops = 0;
     captureAgeMs = captureIntervalMs = cpuSubmitMs = 0.0;
@@ -736,7 +784,7 @@ bool process(cap::Direct3D11CaptureFrame const& frame) {
     const auto size = frame.ContentSize();
     if (size.Width != poolSize.Width || size.Height != poolSize.Height) {
         poolSize = size;
-        pool.Recreate(rtDev, FMT, 2, size);
+        pool.Recreate(rtDev, FMT, 3, size);
         return false;
     }
     com_ptr<ID3D11Texture2D> tex;
@@ -961,20 +1009,27 @@ void tick() {
             historyValid = false;
             outputInvalid = true;
         }
+        pendingFrame = nullptr;
         while (pool.TryGetNextFrame()) {}
         return; // outer loop's 50 ms timeout checks for focus returning
     }
-    if (hidden || !IsWindowVisible(overlay)) { ShowWindow(overlay, SW_SHOWNA); hidden = false; }
+    // A sobreposicao so aparece depois do 1o quadro: captura bloqueada nao vira tela preta.
+    if (gotFrame && (hidden || !IsWindowVisible(overlay))) { ShowWindow(overlay, SW_SHOWNA); dirty = true; }
+    hidden = false;
+    if (!gotFrame && GetTickCount64() - startTick > 8000) {
+        stop();
+        MessageBoxW(ui, L"Nenhum quadro capturado. Use modo janela ou sem bordas; o jogo pode bloquear a captura.", L"AUA1", MB_ICONWARNING);
+        return;
+    }
     GetClientRect(game, &client);
     MapWindowPoints(game, nullptr, (POINT*)&client, 2);
     if (W && (client.right - client.left != W || client.bottom - client.top != H))
         outputInvalid = true;
     // The outer message loop wakes on the WGC frame event (or a 50 ms focus
     // watchdog). Drain to the newest frame and count intentionally superseded ones.
-    cap::Direct3D11CaptureFrame frame{nullptr};
     while (auto f = pool.TryGetNextFrame()) {
-        if (frame) ++captureStaleDrops;
-        frame = f;
+        if (pendingFrame) ++captureStaleDrops;
+        pendingFrame = f;
         ++captures;
     }
 
@@ -982,14 +1037,20 @@ void tick() {
     GetCursorInfo(&ci);
     const bool on = ci.flags & CURSOR_SHOWING;
     const bool cursorChanged = (on ? ci.hCursor : nullptr) != lastCursor;
-    const bool moved = ci.ptScreenPos.x != lastPos.x || ci.ptScreenPos.y != lastPos.y || cursorChanged;
-    ClipCursor(&client);
+    // Mouse de camera (cursor oculto) nao gera redesenho extra disputando quadros novos.
+    const bool moved = cursorChanged || (on && (ci.ptScreenPos.x != lastPos.x || ci.ptScreenPos.y != lastPos.y));
+    // Nao sobrescreve o travamento de mouse que o proprio jogo ja faz dentro da janela.
+    RECT clip{};
+    if (!GetClipCursor(&clip) || clip.left < client.left || clip.top < client.top ||
+        clip.right > client.right || clip.bottom > client.bottom)
+        ClipCursor(&client);
     MagShowSystemCursor(FALSE);
 
-    if (frame || (W && (moved || dirty))) {
+    if (pendingFrame || (W && (moved || dirty))) {
         // If the GPU is still working on the previous AUA1 frame, discard this
         // newest capture rather than building latency in an internal queue.
         if (gpuFrameGate.tryBegin(ctx.get())) {
+            const auto frame = std::exchange(pendingFrame, nullptr);
             LARGE_INTEGER submitStart{}, submitEnd{};
             QueryPerformanceCounter(&submitStart);
             const bool hasNewCapture = static_cast<bool>(frame);
@@ -998,6 +1059,7 @@ void tick() {
 
             const bool outputReady = hasNewCapture ? process(frame) : true;
             if (W && outputReady && !outputInvalid) {
+                if (hasNewCapture) gotFrame = true;
                 if (present(on)) {
                     lastCursor = on ? ci.hCursor : nullptr;
                     lastPos = ci.ptScreenPos;
@@ -1015,7 +1077,7 @@ void tick() {
                 cpuSubmitMs = double(submitEnd.QuadPart - submitStart.QuadPart) *
                     1000.0 / double(qpcFrequency.QuadPart);
         } else {
-            if (frame) ++gpuBusyDrops;
+            if (pendingFrame) ++gpuBusyDrops; // quadro fica guardado e e tentado em 1 ms
             // Keep cursor/dirty state pending until a GPU slot becomes available.
             if (moved || dirty) dirty = true;
         }
@@ -1029,7 +1091,7 @@ void tick() {
         const wchar_t* names[]{L"Desligada", L"Leve", L"Alta"};
         wchar_t t[512];
         swprintf_s(t, 512,
-            L"Captura %.0f (intervalo %.1f ms, idade %.1f ms) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | fila GPU %u/1 | descartes captura %d / GPU %d / Present %d\nGPU ms (amostra 1/4): captura %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f | CPU envio %.2f ms",
+            L"Captura %.0f (intervalo %.1f ms, idade %.1f ms) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | fila GPU %u/2 | descartes captura %d / GPU %d / Present %d\nGPU ms (amostra 1/4): captura %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f | CPU envio %.2f ms",
             captureFps, captureIntervalMs, captureAgeMs, processFps, displayFps,
             W, H, DW, DH, names[sel(aiBox)], gpuFrameGate.pendingCount(), captureStaleDrops, gpuBusyDrops, presentBusyDrops,
             gpuProfiler.milliseconds(GpuStage::Capture), gpuProfiler.milliseconds(GpuStage::Motion),
@@ -1075,7 +1137,7 @@ void refresh() {
 
 void toggle() {
     try { if (overlay) stop(); else start(); }
-    catch (winrt::hresult_error const& e) { stop(); MessageBoxW(ui, e.message().c_str(), L"AUA1", MB_ICONERROR); }
+    catch (winrt::hresult_error const& e) { stop(); resetIfDeviceLost(); MessageBoxW(ui, e.message().c_str(), L"AUA1", MB_ICONERROR); }
 }
 
 LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -1191,8 +1253,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         }
         if (!overlay) { WaitMessage(); continue; }
         HANDLE waitHandles[]{frameEvent};
-        MsgWaitForMultipleObjects(1, waitHandles, FALSE, 50, QS_ALLINPUT);
+        MsgWaitForMultipleObjects(1, waitHandles, FALSE, (pendingFrame || dirty) ? 1 : 50, QS_ALLINPUT);
         try { tick(); }
-        catch (winrt::hresult_error const& e) { stop(); MessageBoxW(ui, e.message().c_str(), L"AUA1", MB_ICONERROR); }
+        catch (winrt::hresult_error const& e) { stop(); resetIfDeviceLost(); MessageBoxW(ui, e.message().c_str(), L"AUA1", MB_ICONERROR); }
     }
 }

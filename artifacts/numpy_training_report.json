@@ -1,0 +1,6 @@
+{
+  "dados": "96 capturas de godot-demo-projects (MIT), maioria 1280x720/1600x900, poucas 1080p/4K, com HUD sintetico; 80 treino, 16 validacao",
+  "rede_isolada_psnr_db": {"leve": {"geral": [20.55, 21.58], "hud": [17.46, 18.47]}, "alta": {"geral": [21.84, 23.52], "hud": [18.75, 20.61]}},
+  "pipeline_simulado_8_imagens_psnr_db": {"leve": {"geral": [26.71, 27.55], "hud": [17.77, 18.43]}, "alta": {"geral": [27.40, 28.98], "hud": [18.16, 20.47]}},
+  "nota": "Valores [antes, depois]. A validacao tambem escolheu o melhor checkpoint. Simulacao nao inclui nitidez nem temporal."
+}
