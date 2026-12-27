@@ -1,0 +1,14 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -B out -A x64
+      - run: cmake --build out --config Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AUA1
+          path: out/Release/AUA1.exe
+          if-no-files-found: error
