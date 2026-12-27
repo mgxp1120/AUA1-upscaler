@@ -294,7 +294,14 @@ bool swapSlotReady() {
     if (!latencyHandle || !syncEnabled() || slotHeld) return true;
     if (WaitForSingleObjectEx(latencyHandle, 0, FALSE) == WAIT_OBJECT_0) slotHeld = true;
     else if (!slotWaitSince) slotWaitSince = GetTickCount64();
-    else if (GetTickCount64() - slotWaitSince > 100) slotHeld = true; // driver sem sinal: nao trava
+    else if (GetTickCount64() - slotWaitSince > 250) {
+        // Fail open once if a driver exposes a waitable object that never signals.
+        // Closing this handle disables only the pacing gate; Present stays non-blocking.
+        CloseHandle(latencyHandle);
+        latencyHandle = nullptr;
+        slotHeld = true;
+        slotWaitSince = 0;
+    }
     return slotHeld;
 }
 
@@ -984,7 +991,9 @@ bool present(bool cursorOn) {
     gpuProfiler.endStage(ctx.get(), GpuStage::Presentation);
     // Submit immediately without blocking the game thread on another VSync.
     // DXGI_ERROR_WAS_STILL_DRAWING is a dropped overlay update, not a fatal error.
-    const HRESULT presentHr = chain->Present(syncEnabled() ? 1 : 0, DXGI_PRESENT_DO_NOT_WAIT);
+    // Always use interval zero: waitable-object pacing limits queue depth without
+    // adding a second VSync clock on top of the game's own presentation cadence.
+    const HRESULT presentHr = chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
     gpuFrameGate.submit(ctx.get());
     gpuProfiler.endFrame(ctx.get());
     if (presentHr == DXGI_ERROR_WAS_STILL_DRAWING) {
@@ -1259,9 +1268,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     aiBox = combo(L"IA (Ctrl+Alt+A):", 118, {L"Desligada", L"Leve", L"Alta (mais pesada)"}, 1);
     fpsBox = combo(L"Contador:", 151, {L"Desligado", L"Só FPS", L"Detalhado"}, 1);
     tmpBox = ctl(L"BUTTON", L"Temporal (custa GPU)", BS_AUTOCHECKBOX, 105, 186, 145, 24, 4);
-    ctl(L"BUTTON", L"Sincronizar tela", BS_AUTOCHECKBOX, 260, 186, 140, 24, 8);
+    ctl(L"BUTTON", L"Ritmo adaptativo", BS_AUTOCHECKBOX, 260, 186, 140, 24, 8);
     CheckDlgButton(ui, 8, BST_CHECKED);
-    ctl(L"STATIC", L"⚠️ Recomendado: ativar o VSync dentro do jogo.", 0, 12, 210, 398, 22, 0);
+    ctl(L"STATIC", L"VSync do jogo é independente; o AUA1 evita um segundo VSync.", 0, 12, 210, 398, 22, 0);
     CheckDlgButton(ui, 4, BST_UNCHECKED); // opt-in: avoids motion + temporal passes by default
     ctl(L"STATIC", L"Tema:", 0, 12, 238, 55, 22, 0);
     themeBox = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 105, 234, 285, 120, 6);
