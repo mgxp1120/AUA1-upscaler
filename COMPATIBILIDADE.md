@@ -4,13 +4,13 @@ Esta revisão prioriza sincronização do WGC/D3D11, baixa latência e diagnóst
 
 ## O que mudou
 
-- O contexto imediato D3D11 é protegido com `ID3D11Multithread` antes de ser compartilhado com a frame pool `CreateFreeThreaded`. A proteção sincroniza chamadas concorrentes ao contexto; ela adiciona um pequeno custo por chamada, mas elimina o uso desprotegido do contexto em um caminho multithread.
+- O callback `CreateFreeThreaded` da WGC apenas sinaliza `frameEvent`; cópias, dispatches, queries e desenho usam o contexto imediato na mesma thread principal. A proteção `ID3D11Multithread` foi removida porque não havia chamadas concorrentes ao contexto e ela adicionava uma seção crítica a cada chamada D3D11.
 - O loop é orientado pelo evento da captura WGC e mensagens da interface. Um timeout de 50 ms verifica foco/minimização sem polling fixo de 4 ms.
-- O AUA1 permite apenas um frame pendente no gate GPU. Se a GPU não concluiu o anterior, a captura mais nova é descartada em vez de aumentar a latência com uma fila.
-- O profiler GPU coleta timestamps em 1 de cada 4 frames para diminuir o custo das medições.
+- O AUA1 permite apenas um frame pendente no gate GPU (um slot; a versão anterior tinha dois slots). Se a GPU não concluiu o anterior, a captura mais nova é descartada em vez de aumentar a latência com uma fila.
+- O profiler GPU coleta timestamps em 1 de cada 8 frames para diminuir o custo das medições.
 - O status separa capturas intermediárias substituídas, descartes porque a GPU ainda está ocupada e recusas de apresentação pelo DXGI.
 - O overlay sempre apresenta com intervalo zero e `DXGI_PRESENT_DO_NOT_WAIT`: não cria um segundo relógio de VSync sobre o jogo.
-- A opção `Ritmo adaptativo` usa o waitable object da swap chain para limitar a fila a um frame sem esperar o VSync do overlay. Se um driver entregar um handle que não sinaliza em 250 ms, o AUA1 desativa apenas esse gate e continua com apresentação não bloqueante.
+- A opção `Ritmo adaptativo` usa o waitable object da swap chain para limitar a fila a um frame sem esperar o VSync do overlay. Se `Present` for recusado com `DXGI_ERROR_WAS_STILL_DRAWING`, o token local é liberado para aguardar o próximo sinal, em vez de repetir tentativas imediatas. Se um driver entregar um handle que não sinaliza em 250 ms, o AUA1 desativa apenas esse gate e continua com apresentação não bloqueante.
 
 ## Como interpretar o status
 
