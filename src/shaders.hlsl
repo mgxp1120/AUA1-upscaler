@@ -1,5 +1,6 @@
 // AUA1: movimento -> rede neural -> acúmulo temporal -> nitidez
 #include "weights.hlsli"
+#include "weights_hq.hlsli"
 cbuffer C : register(b0) { uint2 src; uint2 outSize; float sharp; uint flags; float2 off; };
 Texture2D<float4> Cur : register(t0);
 Texture2D<float4> Prev : register(t1);
@@ -84,6 +85,37 @@ float sad(int2 o, int2 v) {
         }
     }
     OutH[id.xy] = float4(c, 1);
+}
+
+// Modo IA Alta: 16 canais, 3 camadas
+Texture2DArray<float4> FA : register(t2);
+RWTexture2DArray<float4> OA : register(u0);
+float4 leaky(float4 a) { return max(a, .1 * a); }
+
+[numthreads(8, 8, 1)] void cs_h1(uint3 id : SV_DispatchThreadID) {
+    float4 a[4] = { C1[0], C1[1], C1[2], C1[3] };
+    [unroll] for (int t = 0; t < 9; t++) {
+        float x = (Y(Cur, int2(id.xy) + int2(t % 3, t / 3) - 1) - .5) * 2;
+        [unroll] for (int g = 0; g < 4; g++) a[g] += Q1[t * 4 + g] * x;
+    }
+    [unroll] for (int k = 0; k < 4; k++) OA[uint3(id.xy, k)] = leaky(a[k]);
+}
+#define CONV(Q, C) float4 a[4] = { C[0], C[1], C[2], C[3] }; \
+    [unroll] for (int t = 0; t < 9; t++) { \
+        int2 p = inSrc(int2(id.xy) + int2(t % 3, t / 3) - 1); \
+        [unroll] for (int h = 0; h < 4; h++) { \
+            float4 x = FA[int3(p, h)]; \
+            [unroll] for (int g = 0; g < 4; g++) a[g] += mul(x, Q[(t * 4 + g) * 4 + h]); } }
+
+[numthreads(8, 8, 1)] void cs_h2(uint3 id : SV_DispatchThreadID) {
+    CONV(Q2, C2)
+    [unroll] for (int k = 0; k < 4; k++) OA[uint3(id.xy, k)] = leaky(a[k]);
+}
+[numthreads(8, 8, 1)] void cs_h3(uint3 id : SV_DispatchThreadID) {
+    CONV(Q3, C3)
+    float4 r = C4;
+    [unroll] for (int m = 0; m < 4; m++) r += mul(leaky(a[m]), Q4[m]);
+    [unroll] for (uint k = 0; k < 4; k++) OutRes[id.xy * 2 + uint2(k & 1, k >> 1)] = r[k];
 }
 
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD; };

@@ -14,6 +14,7 @@
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include <algorithm>
 #include <chrono>
+#include <cwchar>
 #include <initializer_list>
 #include <utility>
 #include <vector>
@@ -21,6 +22,9 @@
 #include "cs_conv1.h"
 #include "cs_conv2.h"
 #include "cs_temporal.h"
+#include "cs_h1.h"
+#include "cs_h2.h"
+#include "cs_h3.h"
 #include "vs_main.h"
 #include "ps_sharp.h"
 #include "ps_cursor.h"
@@ -35,6 +39,11 @@ struct CB { UINT src[2], dst[2]; float sharp; UINT flags; float off[2]; };
 
 HWND ui, list, sharpBox, aiBox, tmpBox, startBtn, status, game, overlay;
 std::vector<HWND> windows;
+HWND resBox, fpsBox, vsBox;
+com_ptr<ID3D11ComputeShader> h1, h2, h3;
+RECT orig;
+bool resized, dirty;
+int shown, hudW, hudH;
 HANDLE frameEvent, vsync;
 com_ptr<ID3D11Device> dev;
 com_ptr<ID3D11DeviceContext> ctx;
@@ -49,7 +58,7 @@ wdx::Direct3D11::IDirect3DDevice rtDev{nullptr};
 cap::Direct3D11CaptureFramePool pool{nullptr};
 cap::GraphicsCaptureSession session{nullptr};
 winrt::Windows::Graphics::SizeInt32 poolSize;
-Tex cur, prev, mv, f0, f1, res, hist[2], icon;
+Tex cur, prev, mv, f0, f1, res, hist[2], icon, fa, fb, hud;
 int W, H, DW, DH, VX, VY, frames, hi;
 bool valid, ready, hidden;
 RECT mon, client;
@@ -57,9 +66,9 @@ HCURSOR lastCursor;
 POINT lastPos, hot;
 ULONGLONG tick0;
 
-Tex make(int w, int h, DXGI_FORMAT f, bool uav = true, const void* init = nullptr) {
+Tex make(int w, int h, DXGI_FORMAT f, bool uav = true, const void* init = nullptr, int slices = 1) {
     Tex r;
-    D3D11_TEXTURE2D_DESC d{UINT(w), UINT(h), 1, 1, f, {1, 0}, D3D11_USAGE_DEFAULT,
+    D3D11_TEXTURE2D_DESC d{UINT(w), UINT(h), 1, UINT(slices), f, {1, 0}, D3D11_USAGE_DEFAULT,
         UINT(D3D11_BIND_SHADER_RESOURCE | (uav ? D3D11_BIND_UNORDERED_ACCESS : 0)), 0, 0};
     D3D11_SUBRESOURCE_DATA sd{init, UINT(w * 4), 0};
     check_hresult(dev->CreateTexture2D(&d, init ? &sd : nullptr, r.t.put()));
@@ -79,6 +88,8 @@ void resize(int w, int h) {
     f0 = make(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
     f1 = make(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
     res = make(w * 2, h * 2, DXGI_FORMAT_R16_FLOAT);
+    fa = make(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true, nullptr, 4);
+    fb = make(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true, nullptr, 4);
     for (auto& t : hist) t = make(DW, DH, DXGI_FORMAT_R8G8B8A8_UNORM);
     valid = false;
 }
@@ -96,7 +107,27 @@ void run(ID3D11ComputeShader* cs, std::initializer_list<ID3D11ShaderResourceView
     ctx->CSSetUnorderedAccessViews(0, 2, nu, nullptr);
 }
 
+int sel(HWND c) { return int(SendMessageW(c, CB_GETCURSEL, 0, 0)); }
+
+// Redimensiona a área do jogo para uma fração da tela (Qualidade, Balanceado, Desempenho)
+void fitGame(int mode) {
+    if (mode <= 0) return;
+    const float K[]{0, 1 / 1.5f, .6f, .5f};
+    RECT wr, cr;
+    GetWindowRect(game, &wr); GetClientRect(game, &cr);
+    int mw = mon.right - mon.left, mh = mon.bottom - mon.top;
+    int tw = int(mw * K[mode] + .5f) & ~1, th = int(mh * K[mode] + .5f) & ~1;
+    int ww = tw + (wr.right - wr.left) - cr.right, wh = th + (wr.bottom - wr.top) - cr.bottom;
+    orig = wr;
+    resized = SetWindowPos(game, nullptr, mon.left + (mw - ww) / 2, mon.top + (mh - wh) / 2, ww, wh,
+        SWP_NOZORDER | SWP_NOACTIVATE) != 0;
+}
+
 void stop() {
+    if (resized && IsWindow(game))
+        SetWindowPos(game, nullptr, orig.left, orig.top, orig.right - orig.left, orig.bottom - orig.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    resized = false;
+    hud = Tex{};
     if (session) session.Close();
     if (pool) pool.Close();
     session = nullptr; pool = nullptr;
@@ -122,6 +153,9 @@ void start() {
         check_hresult(dev->CreateComputeShader(g_cs_conv1, sizeof g_cs_conv1, nullptr, conv1.put()));
         check_hresult(dev->CreateComputeShader(g_cs_conv2, sizeof g_cs_conv2, nullptr, conv2.put()));
         check_hresult(dev->CreateComputeShader(g_cs_temporal, sizeof g_cs_temporal, nullptr, temporal.put()));
+        check_hresult(dev->CreateComputeShader(g_cs_h1, sizeof g_cs_h1, nullptr, h1.put()));
+        check_hresult(dev->CreateComputeShader(g_cs_h2, sizeof g_cs_h2, nullptr, h2.put()));
+        check_hresult(dev->CreateComputeShader(g_cs_h3, sizeof g_cs_h3, nullptr, h3.put()));
         check_hresult(dev->CreateVertexShader(g_vs_main, sizeof g_vs_main, nullptr, vs.put()));
         check_hresult(dev->CreatePixelShader(g_ps_sharp, sizeof g_ps_sharp, nullptr, psSharp.put()));
         check_hresult(dev->CreatePixelShader(g_ps_cursor, sizeof g_ps_cursor, nullptr, psCursor.put()));
@@ -139,6 +173,7 @@ void start() {
     MONITORINFO mi{sizeof mi};
     GetMonitorInfoW(MonitorFromWindow(game, MONITOR_DEFAULTTONEAREST), &mi);
     mon = mi.rcMonitor;
+    fitGame(sel(resBox));
     int mw = mon.right - mon.left, mh = mon.bottom - mon.top;
     overlay = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
         L"AUA1O", L"", WS_POPUP, mon.left, mon.top, mw, mh, nullptr, nullptr, nullptr, nullptr);
@@ -171,7 +206,7 @@ void start() {
     try { session.IsBorderRequired(false); } catch (...) {}
     try { session.MinUpdateInterval(std::chrono::milliseconds(1)); } catch (...) {}
     session.StartCapture();
-    W = H = frames = 0; ready = hidden = false; lastCursor = nullptr; tick0 = GetTickCount64();
+    W = H = frames = shown = 0; ready = hidden = false; lastCursor = nullptr; tick0 = GetTickCount64();
     SetWindowTextW(startBtn, L"Parar (Ctrl+Alt+S)");
     SetForegroundWindow(game);
 }
@@ -226,14 +261,20 @@ void process(cap::Direct3D11CaptureFrame const& frame) {
     D3D11_BOX box{UINT(x), UINT(y), 0, UINT(x + w), UINT(y + h), 1};
     ctx->CopySubresourceRegion(cur.t.get(), 0, 0, 0, 0, tex.get(), 0, &box);
 
-    bool ai = IsDlgButtonChecked(ui, 3), tmp = IsDlgButtonChecked(ui, 4) && valid;
+    int ai = sel(aiBox);
+    bool tmp = IsDlgButtonChecked(ui, 4) && valid;
     CB cb{{UINT(W), UINT(H)}, {UINT(DW), UINT(DH)}, SendMessageW(sharpBox, CB_GETCURSEL, 0, 0) / 4.f,
-        UINT(ai) | (tmp ? 2u : 0u), {float(VX), float(VY)}};
+        UINT(ai > 0) | (tmp ? 2u : 0u), {float(VX), float(VY)}};
     ctx->UpdateSubresource(cbuf.get(), 0, nullptr, &cb, 0, 0);
     ID3D11Buffer* b = cbuf.get();
     ctx->CSSetConstantBuffers(0, 1, &b);
     if (tmp) run(motion.get(), {cur.s.get(), prev.s.get()}, mv.u.get(), nullptr, (W + 7) / 8, (H + 7) / 8);
-    if (ai) {
+    if (ai == 2) {
+        run(h1.get(), {cur.s.get()}, fa.u.get(), nullptr, W, H);
+        run(h2.get(), {nullptr, nullptr, fa.s.get()}, fb.u.get(), nullptr, W, H);
+        run(h3.get(), {nullptr, nullptr, fb.s.get()}, res.u.get(), nullptr, W, H);
+    }
+    if (ai == 1) {
         run(conv1.get(), {cur.s.get()}, f0.u.get(), f1.u.get(), W, H);
         run(conv2.get(), {nullptr, nullptr, f0.s.get(), f1.s.get()}, res.u.get(), nullptr, W, H);
     }
@@ -260,20 +301,49 @@ void present(bool cursorOn) {
     ctx->RSSetViewports(1, &v);
     ctx->Draw(3, 0);
     ctx->PSSetShaderResources(6, 1, &none);
+    ctx->OMSetBlendState(blend.get(), nullptr, ~0u);
+    ctx->PSSetShader(psCursor.get(), nullptr, 0);
+    auto quad = [&](Tex const& t, float x, float y, float w, float h) {
+        D3D11_VIEWPORT q{x, y, w, h, 0, 1};
+        ID3D11ShaderResourceView* view = t.s.get();
+        ctx->RSSetViewports(1, &q);
+        ctx->PSSetShaderResources(7, 1, &view);
+        ctx->Draw(3, 0);
+    };
     if (cursorOn && icon.s) {
         float k = float(DW) / W;
-        D3D11_VIEWPORT c{VX + (lastPos.x - client.left - hot.x) * k, VY + (lastPos.y - client.top - hot.y) * k,
-            128 * k, 128 * k, 0, 1};
-        ctx->RSSetViewports(1, &c);
-        ctx->OMSetBlendState(blend.get(), nullptr, ~0u);
-        ctx->PSSetShader(psCursor.get(), nullptr, 0);
-        s = icon.s.get();
-        ctx->PSSetShaderResources(7, 1, &s);
-        ctx->Draw(3, 0);
-        ctx->OMSetBlendState(nullptr, nullptr, ~0u);
+        quad(icon, VX + (lastPos.x - client.left - hot.x) * k, VY + (lastPos.y - client.top - hot.y) * k, 128 * k, 128 * k);
     }
+    if (hud.s && sel(fpsBox) > 0) quad(hud, VX + 10.f, VY + 10.f, float(hudW), float(hudH));
+    ctx->OMSetBlendState(nullptr, nullptr, ~0u);
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
-    check_hresult(chain->Present(1, 0));
+    check_hresult(chain->Present(IsDlgButtonChecked(ui, 5) ? 1 : 0, 0));
+    shown++;
+}
+
+void drawHud(const wchar_t* text) {
+    HDC dc = CreateCompatibleDC(nullptr);
+    HFONT font = CreateFontW(-18, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY, 0, L"Consolas");
+    auto oldFont = SelectObject(dc, font);
+    RECT r{};
+    DrawTextW(dc, text, -1, &r, DT_CALCRECT);
+    hudW = r.right + 12; hudH = r.bottom + 8;
+    BITMAPINFO bi{{sizeof(BITMAPINFOHEADER), hudW, -hudH, 1, 32, BI_RGB}};
+    DWORD* bits = nullptr;
+    HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void**)&bits, nullptr, 0);
+    auto old = SelectObject(dc, bm);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(0, 255, 0));
+    OffsetRect(&r, 6, 4);
+    DrawTextW(dc, text, -1, &r, 0);
+    GdiFlush();
+    for (int i = 0; i < hudW * hudH; i++) {
+        DWORD g = (bits[i] >> 8) & 255, a = g > 170 ? g : 170; // fundo escuro translúcido
+        bits[i] = (a << 24) | (g << 8);
+    }
+    hud = make(hudW, hudH, DXGI_FORMAT_B8G8R8A8_UNORM, false, bits);
+    SelectObject(dc, old); SelectObject(dc, oldFont);
+    DeleteObject(bm); DeleteObject(font); DeleteDC(dc);
 }
 
 void tick() {
@@ -303,13 +373,21 @@ void tick() {
     if (on && ci.hCursor != lastCursor) loadCursor(ci.hCursor);
     lastCursor = on ? ci.hCursor : nullptr;
     if (frame) process(frame);
-    if (W && (frame || moved)) { present(on); ready = false; }
+    if (W && (frame || moved || dirty)) { present(on); ready = dirty = false; }
 
-    if (GetTickCount64() - tick0 >= 1000) {
-        wchar_t t[128];
-        wsprintfW(t, L"%d quadros/s  |  %dx%d → %dx%d", frames, W, H, DW, DH);
+    ULONGLONG ms = GetTickCount64() - tick0;
+    if (ms >= 500) {
+        double game_fps = frames * 1000.0 / ms, screen_fps = shown * 1000.0 / ms;
+        const wchar_t* names[]{L"Desligada", L"Leve", L"Alta"};
+        wchar_t t[256];
+        swprintf_s(t, 256, L"Jogo %.0f FPS | Tela %.0f FPS | %.1f ms\n%dx%d -> %dx%d | IA %ls | VSync %ls",
+            game_fps, screen_fps, game_fps > 0 ? 1000 / game_fps : 0.0, W, H, DW, DH, names[sel(aiBox)],
+            IsDlgButtonChecked(ui, 5) ? L"ligado" : L"desligado");
         SetWindowTextW(status, t);
-        frames = 0; tick0 = GetTickCount64();
+        if (sel(fpsBox) == 1) swprintf_s(t, 256, L"%.0f FPS", game_fps);
+        if (sel(fpsBox) > 0) drawHud(t);
+        dirty = true;
+        frames = shown = 0; tick0 = GetTickCount64();
     }
 }
 
@@ -339,7 +417,7 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_COMMAND && LOWORD(w) == 1) refresh();
     if (m == WM_COMMAND && LOWORD(w) == 2) toggle();
     if (m == WM_HOTKEY && w == 1 && overlay) stop();
-    if (m == WM_HOTKEY && w == 2) CheckDlgButton(h, 3, !IsDlgButtonChecked(h, 3));
+    if (m == WM_HOTKEY && w == 2) SendMessageW(aiBox, CB_SETCURSEL, (sel(aiBox) + 1) % 3, 0);
     return DefWindowProcW(h, m, w, l);
 }
 
@@ -357,7 +435,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     int dpi = GetDpiForSystem();
     auto S = [&](int v) { return MulDiv(v, dpi, 96); };
     ui = CreateWindowExW(0, L"AUA1", L"AUA1 - AI Upscaling Anywhere 1", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, S(420), S(250), nullptr, nullptr, inst, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, S(420), S(350), nullptr, nullptr, inst, nullptr);
     HFONT font = CreateFontW(-S(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, L"Segoe UI");
     auto ctl = [&](PCWSTR cls, PCWSTR text, DWORD style, int x, int y, int w, int h, int id) {
         HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), ui, HMENU(INT_PTR(id)), inst, nullptr);
@@ -370,11 +448,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     sharpBox = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 80, 51, 100, 200, 0);
     for (auto s : {L"0%", L"25%", L"50%", L"75%", L"100%"}) SendMessageW(sharpBox, CB_ADDSTRING, 0, LPARAM(s));
     SendMessageW(sharpBox, CB_SETCURSEL, 2, 0);
-    aiBox = ctl(L"BUTTON", L"IA (Ctrl+Alt+A)", BS_AUTOCHECKBOX, 12, 90, 170, 24, 3);
-    tmpBox = ctl(L"BUTTON", L"Temporal", BS_AUTOCHECKBOX, 200, 90, 120, 24, 4);
-    CheckDlgButton(ui, 3, BST_CHECKED); CheckDlgButton(ui, 4, BST_CHECKED);
-    startBtn = ctl(L"BUTTON", L"Iniciar", 0, 12, 125, 378, 36, 2);
-    status = ctl(L"STATIC", L"Deixe o jogo em modo janela e clique em Iniciar.", 0, 12, 172, 378, 22, 0);
+    auto combo = [&](PCWSTR label, int y, std::initializer_list<PCWSTR> items, int initial) {
+        ctl(L"STATIC", label, 0, 12, y + 4, 90, 22, 0);
+        HWND c = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 105, y, 285, 200, 0);
+        for (auto item : items) SendMessageW(c, CB_ADDSTRING, 0, LPARAM(item));
+        SendMessageW(c, CB_SETCURSEL, initial, 0);
+        return c;
+    };
+    resBox = combo(L"Resolução:", 85, {L"Não alterar o jogo", L"Qualidade (67% da tela)", L"Balanceado (60%)", L"Desempenho (50%)"}, 1);
+    aiBox = combo(L"IA (Ctrl+Alt+A):", 118, {L"Desligada", L"Leve", L"Alta (mais pesada)"}, 1);
+    fpsBox = combo(L"Contador:", 151, {L"Desligado", L"Só FPS", L"Detalhado"}, 1);
+    tmpBox = ctl(L"BUTTON", L"Temporal", BS_AUTOCHECKBOX, 105, 186, 120, 24, 4);
+    vsBox = ctl(L"BUTTON", L"VSync", BS_AUTOCHECKBOX, 240, 186, 100, 24, 5);
+    CheckDlgButton(ui, 4, BST_CHECKED); CheckDlgButton(ui, 5, BST_CHECKED);
+    startBtn = ctl(L"BUTTON", L"Iniciar", 0, 12, 218, 378, 36, 2);
+    status = ctl(L"STATIC", L"Deixe o jogo em modo janela e clique em Iniciar.", 0, 12, 262, 378, 40, 0);
     RegisterHotKey(ui, 1, MOD_CONTROL | MOD_ALT, 'S');
     RegisterHotKey(ui, 2, MOD_CONTROL | MOD_ALT, 'A');
     refresh();
