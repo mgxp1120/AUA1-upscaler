@@ -21,10 +21,16 @@
 #include <utility>
 #include <vector>
 #include <string>
+#include <atomic>
+#include <mutex>
+#include <thread>
+#include <cstring>
 #include "cs_motion.h"
 #include "cs_conv1.h"
 #include "cs_conv2.h"
 #include "cs_temporal.h"
+#include "cs_learn.h"
+#include "online_learning.h"
 #include "cs_h1.h"
 #include "cs_h2.h"
 #include "cs_h3.h"
@@ -38,10 +44,13 @@ namespace wdx = winrt::Windows::Graphics::DirectX;
 constexpr auto FMT = wdx::DirectXPixelFormat::B8G8R8A8UIntNormalized;
 
 struct Tex { com_ptr<ID3D11Texture2D> t; com_ptr<ID3D11ShaderResourceView> s; com_ptr<ID3D11UnorderedAccessView> u; };
-struct CB { UINT src[2], dst[2]; float sharp; UINT flags; float off[2]; };
-static_assert(sizeof(CB) == 32, "HLSL constant-buffer layout must remain 32 bytes");
+struct CB {
+    UINT src[2], dst[2]; float sharp; UINT flags; float off[2];
+    float neuralGain, hudProtect, temporalTrust, residualLimit;
+};
+static_assert(sizeof(CB) == 48, "HLSL constant-buffer layout must stay 16-byte aligned");
 
-enum class GpuStage : size_t { Capture, Motion, Neural, Composite, OverlayDraw, Count };
+enum class GpuStage : size_t { Capture, Motion, Neural, Composite, Presentation, Count };
 
 class GpuProfiler {
     struct Slot {
@@ -150,17 +159,28 @@ public:
 
 HWND ui, list, sharpBox, aiBox, tmpBox, startBtn, status, game, overlay;
 std::vector<HWND> windows;
-HWND resBox, fpsBox, vsBox, themeBox;
-com_ptr<ID3D11ComputeShader> h1, h2, h3;
+HWND resBox, fpsBox, vsBox, themeBox, learnBox, learnStatus;
+com_ptr<ID3D11ComputeShader> h1, h2, h3, learnShader;
 RECT orig;
 bool resized, dirty, tearingSupported;
-double monitorRefreshHz;
-int captures, processedFrames, shown, droppedFrames, hudW, hudH;
+UINT monitorRefreshHz;
+int captures, processedFrames, shown, hudW, hudH;
 HANDLE frameEvent, vsync;
 HBRUSH uiBrush;
 bool darkTheme = true;
 std::wstring settingsFile;
 GpuProfiler gpuProfiler;
+aua1::OnlineLearner onlineLearner;
+constexpr UINT kLearnIntervalFrames = 120;
+struct LearningReadbackSlot {
+    com_ptr<ID3D11Texture2D> staging;
+    com_ptr<ID3D11Query> ready;
+    bool pending = false;
+};
+std::array<LearningReadbackSlot, 3> learningReadbacks{};
+Tex learningTexture;
+UINT learningFrameCounter = 0;
+size_t nextLearningReadback = 0;
 com_ptr<ID3D11Device> dev;
 com_ptr<ID3D11DeviceContext> ctx;
 com_ptr<IDXGISwapChain2> chain;
@@ -182,7 +202,10 @@ bool captureHistoryReady, historyValid, hidden, outputInvalid{true};
 RECT mon, client;
 HCURSOR lastCursor;
 POINT lastPos, hot;
-LARGE_INTEGER tick0{}, qpcFrequency{};
+ULONGLONG tick0;
+
+void run(ID3D11ComputeShader* cs, std::initializer_list<ID3D11ShaderResourceView*> in,
+         ID3D11UnorderedAccessView* o0, ID3D11UnorderedAccessView* o1, int w, int h);
 
 Tex make(int w, int h, DXGI_FORMAT f, bool uav = true, const void* init = nullptr, int slices = 1) {
     Tex r;
@@ -193,6 +216,113 @@ Tex make(int w, int h, DXGI_FORMAT f, bool uav = true, const void* init = nullpt
     check_hresult(dev->CreateShaderResourceView(r.t.get(), nullptr, r.s.put()));
     if (uav) check_hresult(dev->CreateUnorderedAccessView(r.t.get(), nullptr, r.u.put()));
     return r;
+}
+
+std::wstring learningProfilePath(HWND target) {
+    wchar_t local[MAX_PATH]{};
+    const DWORD localLen = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+    if (!localLen || localLen >= MAX_PATH) return {};
+    std::wstring folder = local;
+    folder += L"\\AUA1\\profiles";
+    CreateDirectoryW((std::wstring(local) + L"\\AUA1").c_str(), nullptr);
+    CreateDirectoryW(folder.c_str(), nullptr);
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(target, &pid);
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    wchar_t imagePath[MAX_PATH]{};
+    DWORD pathLen = MAX_PATH;
+    if (!process || !QueryFullProcessImageNameW(process, 0, imagePath, &pathLen)) {
+        if (process) CloseHandle(process);
+        return folder + L"\\default-game.ini";
+    }
+    CloseHandle(process);
+    std::wstring base(imagePath, pathLen);
+    const size_t slash = base.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) base.erase(0, slash + 1);
+    for (auto& ch : base) {
+        if (ch == L'<' || ch == L'>' || ch == L':' || ch == L'"' || ch == L'/' ||
+            ch == L'\\' || ch == L'|' || ch == L'?' || ch == L'*') ch = L'_';
+    }
+    if (base.empty()) base = L"default-game.exe";
+    return folder + L"\\" + base + L".ini";
+}
+
+void ensureLearningTargets() {
+    if (!dev) return;
+    if (!learnShader) check_hresult(dev->CreateComputeShader(g_cs_learn, sizeof g_cs_learn, nullptr, learnShader.put()));
+    if (learningTexture.t) return;
+    learningTexture = make(aua1::kLearnWidth, aua1::kLearnHeight, DXGI_FORMAT_R8G8B8A8_UNORM, true);
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = aua1::kLearnWidth;
+    desc.Height = aua1::kLearnHeight;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc = {1, 0};
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    D3D11_QUERY_DESC queryDesc{D3D11_QUERY_EVENT, 0};
+    for (auto& slot : learningReadbacks) {
+        check_hresult(dev->CreateTexture2D(&desc, nullptr, slot.staging.put()));
+        check_hresult(dev->CreateQuery(&queryDesc, slot.ready.put()));
+        slot.pending = false;
+    }
+}
+
+void releaseLearningTargets() {
+    learningTexture = Tex{};
+    for (auto& slot : learningReadbacks) {
+        slot.staging = nullptr;
+        slot.ready = nullptr;
+        slot.pending = false;
+    }
+    nextLearningReadback = 0;
+    learningFrameCounter = 0;
+}
+
+void pollLearningReadbacks() {
+    if (!onlineLearner.running() || !ctx) return;
+    for (auto& slot : learningReadbacks) {
+        if (!slot.pending) continue;
+        BOOL complete = FALSE;
+        const HRESULT queryResult = ctx->GetData(slot.ready.get(), &complete, sizeof complete,
+            D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (queryResult == S_FALSE || (SUCCEEDED(queryResult) && !complete)) continue;
+        if (FAILED(queryResult)) { slot.pending = false; continue; }
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        const HRESULT mapResult = ctx->Map(slot.staging.get(), 0, D3D11_MAP_READ,
+            D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+        if (SUCCEEDED(mapResult)) {
+            aua1::LearningFrame sample{};
+            const auto* source = static_cast<const uint8_t*>(mapped.pData);
+            for (int y = 0; y < aua1::kLearnHeight; ++y)
+                std::memcpy(sample.data() + size_t(y) * aua1::kLearnWidth * 4,
+                    source + size_t(y) * mapped.RowPitch, aua1::kLearnWidth * 4);
+            ctx->Unmap(slot.staging.get(), 0);
+            onlineLearner.submit(sample);
+        }
+        slot.pending = false;
+    }
+}
+
+void captureLearningObservation() {
+    if (!onlineLearner.running() || !ctx || !learningTexture.t) return;
+    if (++learningFrameCounter < kLearnIntervalFrames) return;
+    learningFrameCounter = 0;
+    size_t selected = learningReadbacks.size();
+    for (size_t n = 0; n < learningReadbacks.size(); ++n) {
+        const size_t i = (nextLearningReadback + n) % learningReadbacks.size();
+        if (!learningReadbacks[i].pending) { selected = i; break; }
+    }
+    if (selected == learningReadbacks.size()) return; // never block rendering for training
+    auto& slot = learningReadbacks[selected];
+    run(learnShader.get(), {cur.s.get()}, learningTexture.u.get(), nullptr,
+        aua1::kLearnWidth, aua1::kLearnHeight);
+    ctx->CopyResource(slot.staging.get(), learningTexture.t.get());
+    ctx->End(slot.ready.get());
+    slot.pending = true;
+    nextLearningReadback = (selected + 1) % learningReadbacks.size();
 }
 
 void resize(int w, int h) {
@@ -219,8 +349,8 @@ void ensureTargets(int ai, bool needMotion, bool needComposite) {
     if (!needMotion) mv = Tex{};
     if (!needComposite) { hist[0] = Tex{}; hist[1] = Tex{}; }
     if (!needComposite) return;
-    if (!hist[0].t) hist[0] = make(DW, DH, DXGI_FORMAT_R16G16B16A16_FLOAT);
-    if (!hist[1].t) hist[1] = make(DW, DH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    if (!hist[0].t) hist[0] = make(DW, DH, DXGI_FORMAT_R8G8B8A8_UNORM);
+    if (!hist[1].t) hist[1] = make(DW, DH, DXGI_FORMAT_R8G8B8A8_UNORM);
     if (ai > 0 && !res.t) res = make(W * 2, H * 2, DXGI_FORMAT_R16_FLOAT);
     if (ai == 1) {
         if (!f0.t) f0 = make(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -231,7 +361,7 @@ void ensureTargets(int ai, bool needMotion, bool needComposite) {
         if (!fb.t) fb = make(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, true, nullptr, 4);
     }
     if (needMotion && !mv.t)
-        mv = make((W + 7) / 8, (H + 7) / 8, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        mv = make((W + 7) / 8, (H + 7) / 8, DXGI_FORMAT_R16G16_FLOAT);
 }
 
 void run(ID3D11ComputeShader* cs, std::initializer_list<ID3D11ShaderResourceView*> in,
@@ -245,24 +375,6 @@ void run(ID3D11ComputeShader* cs, std::initializer_list<ID3D11ShaderResourceView
     ctx->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
     ctx->CSSetShaderResources(0, 7, ns);
     ctx->CSSetUnorderedAccessViews(0, 2, nu, nullptr);
-}
-
-// Motion operates on one vector per 8x8 source block, not per source pixel.
-// Dispatching it with the generic pixel-sized dimensions launched roughly 64x
-// more threads than the shader could use. This path sizes the grid in blocks.
-void runMotion(int width, int height) {
-    const UINT blocksX = UINT((width + 7) / 8);
-    const UINT blocksY = UINT((height + 7) / 8);
-    ID3D11ShaderResourceView* resources[7]{cur.s.get(), prev.s.get()};
-    ID3D11ShaderResourceView* noResources[7]{};
-    ID3D11UnorderedAccessView* outputs[2]{mv.u.get(), nullptr};
-    ID3D11UnorderedAccessView* noOutputs[2]{};
-    ctx->CSSetShaderResources(0, 7, resources);
-    ctx->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
-    ctx->CSSetShader(motion.get(), nullptr, 0);
-    ctx->Dispatch((blocksX + 7) / 8, (blocksY + 7) / 8, 1);
-    ctx->CSSetShaderResources(0, 7, noResources);
-    ctx->CSSetUnorderedAccessViews(0, 2, noOutputs, nullptr);
 }
 
 int sel(HWND c) { return int(SendMessageW(c, CB_GETCURSEL, 0, 0)); }
@@ -291,6 +403,7 @@ void saveSettings() {
     write(L"Temporal", IsDlgButtonChecked(ui, 4) == BST_CHECKED);
     write(L"VSync", IsDlgButtonChecked(ui, 5) == BST_CHECKED);
     write(L"DarkTheme", darkTheme ? 1 : 0);
+    write(L"OnlineLearning", IsDlgButtonChecked(ui, 7) == BST_CHECKED);
 }
 
 void loadSettings() {
@@ -307,6 +420,8 @@ void loadSettings() {
     CheckDlgButton(ui, 4, GetPrivateProfileIntW(L"Settings", L"Temporal", 0, settingsFile.c_str()) ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(ui, 5, GetPrivateProfileIntW(L"Settings", L"VSync", 1, settingsFile.c_str()) ? BST_CHECKED : BST_UNCHECKED);
     darkTheme = GetPrivateProfileIntW(L"Settings", L"DarkTheme", 1, settingsFile.c_str()) != 0;
+    CheckDlgButton(ui, 7, GetPrivateProfileIntW(L"Settings", L"OnlineLearning", 0, settingsFile.c_str())
+        ? BST_CHECKED : BST_UNCHECKED);
     SendMessageW(themeBox, CB_SETCURSEL, darkTheme ? 0 : 1, 0);
 }
 
@@ -330,33 +445,6 @@ void applyTheme() {
     }
 }
 
-double queryMonitorRefreshRate(PCWSTR gdiDeviceName) {
-    UINT32 pathCount = 0, modeCount = 0;
-    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS)
-        return 0.0;
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
-    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(),
-            &modeCount, modes.data(), nullptr) != ERROR_SUCCESS)
-        return 0.0;
-
-    for (UINT32 i = 0; i < pathCount; ++i) {
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
-        source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-        source.header.size = sizeof(source);
-        source.header.adapterId = paths[i].sourceInfo.adapterId;
-        source.header.id = paths[i].sourceInfo.id;
-        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS)
-            continue;
-        if (_wcsicmp(source.viewGdiDeviceName, gdiDeviceName) != 0)
-            continue;
-        const auto rate = paths[i].targetInfo.refreshRate;
-        if (rate.Numerator && rate.Denominator)
-            return double(rate.Numerator) / double(rate.Denominator);
-    }
-    return 0.0;
-}
-
 void fitGame(int mode) {
     if (mode <= 0) return;
     const float K[]{0, 1 / 1.5f, .6f, .5f};
@@ -372,6 +460,8 @@ void fitGame(int mode) {
 }
 
 void stop() {
+    onlineLearner.stop();
+    releaseLearningTargets();
     if (resized && IsWindow(game))
         SetWindowPos(game, nullptr, orig.left, orig.top, orig.right - orig.left, orig.bottom - orig.top, SWP_NOZORDER | SWP_NOACTIVATE);
     resized = false;
@@ -397,6 +487,12 @@ void start() {
     const int i = int(SendMessageW(list, CB_GETCURSEL, 0, 0));
     if (i < 0 || i >= int(windows.size()) || !IsWindow(windows[i])) return;
     game = windows[i];
+    if (IsDlgButtonChecked(ui, 7) == BST_CHECKED) {
+        if (!onlineLearner.start(learningProfilePath(game)))
+            SetWindowTextW(learnStatus, L"Aprendizado: não foi possível iniciar a thread.");
+    } else {
+        onlineLearner.stop();
+    }
     if (!dev) {
         D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
         check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -440,17 +536,13 @@ void start() {
     mon = mi.rcMonitor;
     DEVMODEW displayMode{};
     displayMode.dmSize = sizeof displayMode;
-    const double legacyRefresh = EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &displayMode)
-        ? double(displayMode.dmDisplayFrequency) : 0.0;
-    monitorRefreshHz = queryMonitorRefreshRate(mi.szDevice);
-    if (monitorRefreshHz <= 0.0) monitorRefreshHz = legacyRefresh;
+    monitorRefreshHz = EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &displayMode)
+        ? displayMode.dmDisplayFrequency : 0;
     fitGame(sel(resBox));
     const int mw = mon.right - mon.left, mh = mon.bottom - mon.top;
     overlay = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
         L"AUA1O", L"", WS_POPUP, mon.left, mon.top, mw, mh, nullptr, nullptr, nullptr, nullptr);
-    // Keep the HWND transparent while its first captured frame is being prepared.
-    // This prevents an uninitialized swap-chain buffer from covering the game.
-    SetLayeredWindowAttributes(overlay, 0, 0, LWA_ALPHA);
+    SetLayeredWindowAttributes(overlay, 0, 255, LWA_ALPHA);
 
     com_ptr<IDXGIAdapter> ad;
     check_hresult(dev.as<IDXGIDevice>()->GetAdapter(ad.put()));
@@ -491,12 +583,11 @@ void start() {
     try { session.MinUpdateInterval(std::chrono::milliseconds(1)); } catch (...) {}
     pendingFrame = nullptr;
     session.StartCapture();
-    ShowWindow(overlay, SW_SHOWNA); // transparent until the first successful Present
-    W = H = captures = processedFrames = shown = droppedFrames = 0;
+    W = H = captures = processedFrames = shown = 0;
     outputInvalid = true;
     hidden = false;
     captureHistoryReady = historyValid = false;
-    lastCursor = nullptr; QueryPerformanceCounter(&tick0);
+    lastCursor = nullptr; tick0 = GetTickCount64();
     SetWindowTextW(startBtn, L"Parar (Ctrl+Alt+S)");
     SetForegroundWindow(game);
 }
@@ -533,9 +624,6 @@ bool process(cap::Direct3D11CaptureFrame const& frame) {
     const auto size = frame.ContentSize();
     if (size.Width != poolSize.Width || size.Height != poolSize.Height) {
         poolSize = size;
-        outputInvalid = true;
-        captureHistoryReady = false;
-        historyValid = false;
         pool.Recreate(rtDev, FMT, 2, size);
         return false;
     }
@@ -573,19 +661,37 @@ bool process(cap::Direct3D11CaptureFrame const& frame) {
     const bool needComposite = ai > 0 || temporalEnabled;
     ensureTargets(ai, useHistory, needComposite);
 
+    const aua1::AdaptiveControls learned = onlineLearner.running()
+        ? onlineLearner.controls() : aua1::AdaptiveControls{};
     CB cb{{UINT(W), UINT(H)}, {UINT(DW), UINT(DH)},
         float(SendMessageW(sharpBox, CB_GETCURSEL, 0, 0)) / 4.f,
         UINT(ai > 0) | (useHistory ? 2u : 0u) | (!needComposite ? 4u : 0u),
-        {float(VX), float(VY)}};
+        {float(VX), float(VY)}, learned.neuralGain, learned.hudProtection,
+        learned.temporalTrust, learned.residualLimit};
     ctx->UpdateSubresource(cbuf.get(), 0, nullptr, &cb, 0, 0);
     ID3D11Buffer* b = cbuf.get();
     ctx->CSSetConstantBuffers(0, 1, &b);
     ID3D11SamplerState* ss = sampler.get();
     ctx->CSSetSamplers(0, 1, &ss);
 
+    if (onlineLearner.running()) {
+        try {
+            ensureLearningTargets();
+            captureLearningObservation();
+        } catch (winrt::hresult_error const&) {
+            // The optional learner must never take down the upscaler if a staging
+            // texture, UAV or optional shader cannot be created on this device.
+            onlineLearner.stop();
+            releaseLearningTargets();
+            CheckDlgButton(ui, 7, BST_UNCHECKED);
+            saveSettings();
+            SetWindowTextW(learnStatus, L"ML online indisponível nesta GPU; reconstrução principal mantida.");
+        }
+    }
+
     if (useHistory) {
         gpuProfiler.beginStage(ctx.get(), GpuStage::Motion);
-        runMotion(W, H);
+        run(motion.get(), {cur.s.get(), prev.s.get()}, mv.u.get(), nullptr, (W + 7) / 8, (H + 7) / 8);
         gpuProfiler.endStage(ctx.get(), GpuStage::Motion);
     }
     if (ai > 0) gpuProfiler.beginStage(ctx.get(), GpuStage::Neural);
@@ -616,9 +722,9 @@ bool process(cap::Direct3D11CaptureFrame const& frame) {
     return true;
 }
 
-bool present(bool cursorOn) {
+void present(bool cursorOn) {
     if (!gpuProfiler.active()) gpuProfiler.beginFrame(ctx.get());
-    gpuProfiler.beginStage(ctx.get(), GpuStage::OverlayDraw);
+    gpuProfiler.beginStage(ctx.get(), GpuStage::Presentation);
     const float black[4]{0, 0, 0, 1};
     ID3D11RenderTargetView* r = rtv.get();
     ID3D11Buffer* b = cbuf.get();
@@ -660,16 +766,13 @@ bool present(bool cursorOn) {
     ctx->PSSetShaderResources(7, 1, &none);
     ctx->OMSetBlendState(nullptr, nullptr, ~0u);
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
-    gpuProfiler.endStage(ctx.get(), GpuStage::OverlayDraw);
+    gpuProfiler.endStage(ctx.get(), GpuStage::Presentation);
     const bool syncToVBlank = IsDlgButtonChecked(ui, 5) == BST_CHECKED;
     const UINT presentFlags = (!syncToVBlank && tearingSupported)
         ? DXGI_PRESENT_ALLOW_TEARING : 0;
-    const HRESULT presentResult = chain->Present(syncToVBlank ? 1 : 0, presentFlags);
+    check_hresult(chain->Present(syncToVBlank ? 1 : 0, presentFlags));
     gpuProfiler.endFrame(ctx.get());
-    if (presentResult == DXGI_STATUS_OCCLUDED) return false;
-    check_hresult(presentResult);
     shown++;
-    return true;
 }
 
 void drawHud(const wchar_t* text) {
@@ -698,16 +801,9 @@ void drawHud(const wchar_t* text) {
     DeleteObject(bm); DeleteObject(font); DeleteDC(dc);
 }
 
-void collectNewestFrame(cap::Direct3D11CaptureFrame& newest) {
-    while (auto frame = pool.TryGetNextFrame()) {
-        if (newest) ++droppedFrames; // Keep latency low: older queued frames are superseded.
-        newest = frame;
-        ++captures;
-    }
-}
-
 void tick() {
     gpuProfiler.poll(ctx.get());
+    pollLearningReadbacks();
     if (!IsWindow(game)) return stop();
     if (GetForegroundWindow() != game || IsIconic(game)) {
         if (!hidden) {
@@ -720,29 +816,24 @@ void tick() {
             outputInvalid = true;
             pendingFrame = nullptr; // never replay a frame captured before focus loss
         }
-        while (pool.TryGetNextFrame()) {} // Drain hidden-window frames without polluting active FPS statistics.
+        while (pool.TryGetNextFrame()) {}
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
         return;
     }
-    // Keep the overlay hidden until a valid captured frame has been rendered and
-    // successfully presented. Showing an uninitialized flip-model backbuffer can
-    // cover the game with undefined (often white) contents.
-    if (hidden) {
-        hidden = false;
-        outputInvalid = true;
-        captureHistoryReady = false;
-        historyValid = false;
-        }
+    if (hidden || !IsWindowVisible(overlay)) { ShowWindow(overlay, SW_SHOWNA); hidden = false; }
     GetClientRect(game, &client);
     MapWindowPoints(game, nullptr, (POINT*)&client, 2);
     if (W && (client.right - client.left != W || client.bottom - client.top != H))
         outputInvalid = true;
     // First wait for capture readiness and collect the newest WGC frame. The DXGI
     // latency handle is then waited before any GPU copy/compute/draw work begins.
-    if (!pendingFrame) WaitForSingleObject(frameEvent, 4);
+    WaitForSingleObject(frameEvent, 4);
     cap::Direct3D11CaptureFrame frame = pendingFrame;
     pendingFrame = nullptr;
-    collectNewestFrame(frame);
+    while (auto f = pool.TryGetNextFrame()) {
+        frame = f;
+        captures++;
+    }
 
     CURSORINFO ci{sizeof ci};
     GetCursorInfo(&ci);
@@ -758,10 +849,7 @@ void tick() {
             // DXGI recommends waiting before starting rendering for this frame.
             // Capture is already ready, so this avoids both a premature vblank wait
             // and a second frame-latency wait at Present.
-            // Use a short, message-pump-friendly wait slice. The outer loop pumps
-            // Win32 messages between slices; queued input can therefore never
-            // masquerade as a signaled frame-latency handle or starve presentation.
-            const DWORD waitResult = WaitForSingleObject(vsync, 2);
+            const DWORD waitResult = WaitForSingleObject(vsync, 1000);
             if (waitResult == WAIT_TIMEOUT) {
                 pendingFrame = frame;
                 dirty = true;
@@ -774,49 +862,53 @@ void tick() {
             }
         }
         // A newer capture may have arrived while the swap chain was back-pressured.
-        collectNewestFrame(frame);
+        while (auto f = pool.TryGetNextFrame()) {
+            frame = f;
+            captures++;
+        }
         if (on && cursorChanged) loadCursor(ci.hCursor);
         lastCursor = on ? ci.hCursor : nullptr;
         lastPos = ci.ptScreenPos;
         const bool outputReady = frame ? process(frame) : true;
-        if (frame && !outputReady) ++droppedFrames;
         if (W && outputReady && !outputInvalid) {
-            if (present(on)) {
-                dirty = false;
-                // The swap-chain now contains a valid image; reveal it atomically.
-                SetLayeredWindowAttributes(overlay, 0, 255, LWA_ALPHA);
-                if (!IsWindowVisible(overlay)) ShowWindow(overlay, SW_SHOWNA);
-            }
+            present(on);
+            dirty = false;
         }
     }
 
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    const double elapsedMs = qpcFrequency.QuadPart > 0
-        ? double(now.QuadPart - tick0.QuadPart) * 1000.0 / double(qpcFrequency.QuadPart) : 0.0;
-    if (elapsedMs >= 500.0) {
-        const double captureFps = captures * 1000.0 / elapsedMs;
-        const double processFps = processedFrames * 1000.0 / elapsedMs;
-        const double displayFps = shown * 1000.0 / elapsedMs;
+    const ULONGLONG ms = GetTickCount64() - tick0;
+    if (ms >= 500) {
+        const double captureFps = captures * 1000.0 / ms;
+        const double processFps = processedFrames * 1000.0 / ms;
+        const double displayFps = shown * 1000.0 / ms;
         const wchar_t* names[]{L"Desligada", L"Leve", L"Alta"};
-        wchar_t t[384];
-        swprintf_s(t, 384,
-            L"Captura %.0f | IA %.0f | Present %.0f FPS | descartados %d | Monitor %.2f Hz\n%dx%d -> %dx%d | IA %ls | VSync %ls%s\nGPU ms: cópia %.2f | fluxo %.2f | IA %.2f | temporal %.2f | desenho %.2f",
-            captureFps, processFps, displayFps, droppedFrames, monitorRefreshHz, W, H, DW, DH, names[sel(aiBox)],
+        wchar_t t[256];
+        swprintf_s(t, 256,
+            L"Captura %.0f | IA %.0f | Present %.0f FPS | Monitor %u Hz\n%dx%d -> %dx%d | IA %ls | VSync %ls%s\nGPU ms: captura %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f",
+            captureFps, processFps, displayFps, monitorRefreshHz, W, H, DW, DH, names[sel(aiBox)],
             IsDlgButtonChecked(ui, 5) ? L"ligado" : L"desligado",
             (!IsDlgButtonChecked(ui, 5) && tearingSupported) ? L" | tearing" : L"",
             gpuProfiler.milliseconds(GpuStage::Capture), gpuProfiler.milliseconds(GpuStage::Motion),
             gpuProfiler.milliseconds(GpuStage::Neural), gpuProfiler.milliseconds(GpuStage::Composite),
-            gpuProfiler.milliseconds(GpuStage::OverlayDraw));
+            gpuProfiler.milliseconds(GpuStage::Presentation));
         SetWindowTextW(status, t);
+        if (onlineLearner.running()) {
+            wchar_t learnerText[192]{};
+            swprintf_s(learnerText, L"ML online: %llu amostras | textura %.0f%% | HUD-like %.0f%% | movimento %.0f%%",
+                static_cast<unsigned long long>(onlineLearner.samples()), onlineLearner.texture() * 100.0f,
+                onlineLearner.hudLike() * 100.0f, onlineLearner.motion() * 100.0f);
+            SetWindowTextW(learnStatus, learnerText);
+        } else {
+            SetWindowTextW(learnStatus, L"ML online: desligado (aprendizado opcional)");
+        }
         if (sel(fpsBox) == 1)
-            swprintf_s(t, 384, L"Captura %.0f | IA %.0f | Present %.0f FPS", captureFps, processFps, displayFps);
+            swprintf_s(t, 256, L"Captura %.0f | IA %.0f | Present %.0f FPS", captureFps, processFps, displayFps);
         if (sel(fpsBox) > 0) {
             drawHud(t);
             dirty = true; // refresh the optional FPS overlay only when enabled
         }
-        captures = processedFrames = shown = droppedFrames = 0;
-        tick0 = now;
+        captures = processedFrames = shown = 0;
+        tick0 = GetTickCount64();
     }
 }
 
@@ -852,6 +944,19 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     if (m == WM_COMMAND && (LOWORD(w) == 4 || LOWORD(w) == 5) && HIWORD(w) == BN_CLICKED)
         saveSettings();
+    if (m == WM_COMMAND && LOWORD(w) == 7 && HIWORD(w) == BN_CLICKED) {
+        saveSettings();
+        if (overlay) {
+            if (IsDlgButtonChecked(ui, 7) == BST_CHECKED) {
+                if (!onlineLearner.start(learningProfilePath(game)))
+                    SetWindowTextW(learnStatus, L"Aprendizado: falha ao iniciar.");
+            } else {
+                onlineLearner.stop();
+                releaseLearningTargets();
+                SetWindowTextW(learnStatus, L"ML online: desligado");
+            }
+        }
+    }
     if (m == WM_HOTKEY && w == 1 && overlay) stop();
     if (m == WM_HOTKEY && w == 2) SendMessageW(aiBox, CB_SETCURSEL, (sel(aiBox) + 1) % 3, 0);
     if (m == WM_CTLCOLORSTATIC || m == WM_CTLCOLORBTN || m == WM_CTLCOLORLISTBOX || m == WM_CTLCOLOREDIT) {
@@ -869,7 +974,6 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     winrt::init_apartment(winrt::apartment_type::single_threaded);
-    QueryPerformanceFrequency(&qpcFrequency);
     MagInitialize();
     frameEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     initSettingsPath();
@@ -883,7 +987,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     const int dpi = GetDpiForSystem();
     auto S = [&](int v) { return MulDiv(v, dpi, 96); };
     ui = CreateWindowExW(0, L"AUA1", L"AUA1 - AI Upscaling Anywhere 1", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, S(440), S(420), nullptr, nullptr, inst, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, S(440), S(480), nullptr, nullptr, inst, nullptr);
     HFONT font = CreateFontW(-S(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, L"Segoe UI");
     auto ctl = [&](PCWSTR cls, PCWSTR text, DWORD style, int x, int y, int w, int h, int id) {
         HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), ui, HMENU(INT_PTR(id)), inst, nullptr);
@@ -915,8 +1019,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     SendMessageW(themeBox, CB_ADDSTRING, 0, LPARAM(L"Escuro"));
     SendMessageW(themeBox, CB_ADDSTRING, 0, LPARAM(L"Claro"));
     SendMessageW(themeBox, CB_SETCURSEL, 0, 0);
-    startBtn = ctl(L"BUTTON", L"Iniciar", 0, 12, 255, 398, 36, 2);
-    status = ctl(L"STATIC", L"Deixe o jogo em modo janela e clique em Iniciar.", 0, 12, 300, 398, 68, 0);
+    learnBox = ctl(L"BUTTON", L"Machine Learning online (beta)", BS_AUTOCHECKBOX, 105, 250, 250, 24, 7);
+    learnStatus = ctl(L"STATIC", L"ML online: desligado (aprendizado opcional)", 0, 12, 276, 398, 22, 0);
+    startBtn = ctl(L"BUTTON", L"Iniciar", 0, 12, 305, 398, 36, 2);
+    status = ctl(L"STATIC", L"Deixe o jogo em modo janela e clique em Iniciar.", 0, 12, 350, 398, 78, 0);
     loadSettings();
     applyTheme();
     RegisterHotKey(ui, 1, MOD_CONTROL | MOD_ALT, 'S');
@@ -928,7 +1034,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
                 MagUninitialize();
-                if (frameEvent) { CloseHandle(frameEvent); frameEvent = nullptr; }
                 if (uiBrush) DeleteObject(uiBrush);
                 return 0;
             }

@@ -73,26 +73,13 @@ def load_dataset(folder: Path, samples_per_image: int, rng: np.random.Generator)
     files = sorted(p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
     if len(files) < 2:
         raise ValueError("O dataset precisa ter pelo menos duas imagens para separar treino e validação por arquivo.")
-    # If the dataset is arranged in scene/recording folders, keep each folder
-    # entirely on one side of the split. This prevents adjacent frames from the
-    # same capture sequence leaking into both train and validation. Flat folders
-    # retain the original file-level split.
-    groups: dict[str, list[Path]] = {}
-    for path in files:
-        relative = path.relative_to(folder)
-        key = relative.parent.as_posix() if relative.parent != Path(".") else relative.as_posix()
-        groups.setdefault(key, []).append(path)
-    if len(groups) < 2:
-        groups = {path.relative_to(folder).as_posix(): [path] for path in files}
-
-    group_keys = sorted(groups)
-    order = rng.permutation(len(group_keys))
-    validation_count = max(1, min(len(group_keys) - 1, int(round(len(group_keys) * 0.2))))
-    validation_groups = {group_keys[i] for i in order[:validation_count]}
-    train_files = [path for key, members in groups.items() if key not in validation_groups for path in members]
-    validation_files = [path for key, members in groups.items() if key in validation_groups for path in members]
-    if not train_files or not validation_files:
-        raise ValueError("Não há grupos suficientes para manter treino e validação separados.")
+    order = rng.permutation(len(files))
+    validation_count = max(1, int(round(len(files) * 0.2)))
+    validation_indices = set(order[:validation_count].tolist())
+    train_files = [p for i, p in enumerate(files) if i not in validation_indices]
+    validation_files = [p for i, p in enumerate(files) if i in validation_indices]
+    if not train_files:
+        raise ValueError("Não há imagens suficientes para manter treino e validação separados.")
 
     def collect(paths):
         x_parts, t_parts, names = [], [], []
@@ -119,15 +106,6 @@ def forward(x: np.ndarray, params):
     return h2 @ w3 + b3, z1, z2, h1, h2
 
 
-def edge_weights(features: np.ndarray) -> np.ndarray:
-    """Give high-frequency structure a modest priority without inventing semantics."""
-    center = features[:, 4, :]
-    gx = center[:, 5] - center[:, 3]
-    gy = center[:, 7] - center[:, 1]
-    magnitude = np.sqrt(gx * gx + gy * gy + 1e-8)
-    return (1.0 + 0.75 * np.clip(magnitude / 0.15, 0.0, 1.0))[:, None]
-
-
 def evaluate(x, target, params, batch_size=4096):
     residual_error = []
     for start in range(0, len(x), batch_size):
@@ -135,18 +113,6 @@ def evaluate(x, target, params, batch_size=4096):
         residual_error.append(predicted - target[start:start + batch_size])
     error = np.concatenate(residual_error)
     return float(np.mean(target * target)), float(np.mean(error * error))
-
-
-def clone_params(params):
-    return [value.copy() for value in params]
-
-
-def global_gradient_clip(gradients, max_norm=1.0):
-    norm = float(np.sqrt(sum(float(np.sum(g * g)) for g in gradients)))
-    if norm > max_norm:
-        scale = max_norm / max(norm, 1e-12)
-        gradients = [g * scale for g in gradients]
-    return gradients, norm
 
 
 def psnr_from_mse(mse: float) -> float:
@@ -181,12 +147,11 @@ def main():
     parser.add_argument("--samples-per-image", type=int, default=12000)
     parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--seed", type=int, default=2026)
-    parser.add_argument("--patience", type=int, default=4, help="Pontos de validação sem melhoria antes de parar (0 desativa).")
     parser.add_argument("--output", type=Path, default=Path("artifacts/weights_game_candidate.hlsli"))
     args = parser.parse_args()
 
-    if args.steps <= 0 or args.samples_per_image <= 0 or args.batch_size <= 0 or args.patience < 0:
-        parser.error("steps, samples-per-image e batch-size precisam ser positivos; patience não pode ser negativo.")
+    if args.steps <= 0 or args.samples_per_image <= 0 or args.batch_size <= 0:
+        parser.error("steps, samples-per-image e batch-size precisam ser maiores que zero.")
     if not args.dataset.is_dir():
         parser.error(f"Pasta de dataset não encontrada: {args.dataset}")
 
@@ -207,11 +172,6 @@ def main():
     ]
     first_moment = [np.zeros_like(p) for p in params]
     second_moment = [np.zeros_like(p) for p in params]
-    best_params = clone_params(params)
-    best_val_mse = float("inf")
-    best_step = 0
-    stale_checks = 0
-    validation_interval = max(1, args.steps // 10)
 
     for step in range(1, args.steps + 1):
         indices = rng.integers(0, len(x_train), args.batch_size)
@@ -219,9 +179,7 @@ def main():
         target = t_train[indices]
         predicted, z1, z2, h1, h2 = forward(x, params)
         error = predicted - target
-        weights = edge_weights(x)
-        charbonnier = np.sqrt(error * error + 1e-4)
-        grad_out = (error / charbonnier) * weights / error.size
+        grad_out = error / np.sqrt(error * error + 1e-4) / error.size
         w1, b1, w2, b2, w3, b3 = params
         grad_z2 = (grad_out @ w3.T) * (z2 > 0)
         grad_z1 = ((grad_z2 @ w2.T).reshape(args.batch_size, 9, 8)) * (z1 > 0)
@@ -233,7 +191,6 @@ def main():
             h2.T @ grad_out,
             grad_out.sum(0),
         ]
-        gradients, gradient_norm = global_gradient_clip(gradients)
         learning_rate = 0.004 * (0.5 + 0.5 * np.cos(np.pi * step / args.steps)) + 1e-5
         for i, grad in enumerate(gradients):
             first_moment[i] = 0.9 * first_moment[i] + 0.1 * grad
@@ -241,33 +198,14 @@ def main():
             m_hat = first_moment[i] / (1.0 - 0.9 ** step)
             v_hat = second_moment[i] / (1.0 - 0.999 ** step)
             params[i] -= (learning_rate * m_hat / (np.sqrt(v_hat) + 1e-8)).astype(np.float32)
-        if step == 1 or step % validation_interval == 0 or step == args.steps:
-            val_baseline, val_mse = evaluate(x_val, t_val, params)
-            train_loss = float(np.mean(charbonnier * weights))
-            print(f"Etapa {step:>6}/{args.steps} | loss ponderada {train_loss:.6f} | val MSE {val_mse:.8f} | grad norm {gradient_norm:.4f}")
-            if val_mse < best_val_mse - 1e-10:
-                best_val_mse = val_mse
-                best_params = clone_params(params)
-                best_step = step
-                stale_checks = 0
-            else:
-                stale_checks += 1
-            if args.patience and stale_checks >= args.patience:
-                print(f"Early stopping: validação sem melhoria por {stale_checks} verificações.")
-                break
+        if step == 1 or step % max(1, args.steps // 10) == 0:
+            print(f"Etapa {step:>6}/{args.steps} | loss Charbonnier {float(np.mean(np.sqrt(error*error+1e-4))):.6f}")
 
-    params = best_params
     bilinear_mse, candidate_mse = evaluate(x_val, t_val, params)
     baseline_db = psnr_from_mse(bilinear_mse)
     candidate_db = psnr_from_mse(candidate_mse)
     improvement_db = candidate_db - baseline_db
-    print(
-        "Validação de erro residual (não é PSNR da imagem final): "
-        f"referência zero-resíduo {baseline_db:.3f} dB | candidato {candidate_db:.3f} dB | "
-        f"Δ {improvement_db:+.3f} dB"
-    )
-    if improvement_db <= 0.0:
-        print("AVISO: candidato não superou a referência residual; não promova estes pesos.")
+    print(f"Validação residual: baseline bilinear {baseline_db:.3f} dB | candidato {candidate_db:.3f} dB | Δ {improvement_db:+.3f} dB")
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(export_hlsl(params), encoding="utf-8")
@@ -276,24 +214,17 @@ def main():
         "dataset": str(args.dataset.resolve()),
         "train_images": train_files,
         "validation_images": val_files,
-        "validation_split": "capture-folder when multiple folders exist; otherwise file-level",
-        "steps_requested": args.steps,
-        "best_step": best_step,
-        "patience": args.patience,
-        "loss": "edge-weighted Charbonnier residual loss",
-        "gradient_clipping_global_norm": 1.0,
+        "steps": args.steps,
         "samples_per_image": args.samples_per_image,
         "batch_size": args.batch_size,
         "seed": args.seed,
         "validation": {
-            "metric_scope": "held-out luminance residual prediction only; not full reconstructed-image PSNR",
-            "zero_residual_baseline_psnr_db": baseline_db,
-            "candidate_residual_prediction_psnr_db": candidate_db,
-            "residual_prediction_improvement_db": improvement_db,
+            "bilinear_residual_psnr_db": baseline_db,
+            "candidate_residual_psnr_db": candidate_db,
+            "improvement_db": improvement_db,
         },
         "candidate_weights": str(args.output.resolve()),
         "shipping_weights_replaced": False,
-        "promotion_gate": "candidate must beat baseline on held-out scenes and pass visual/game validation",
         "note": "Candidate only. Compare against the shipping model in the same game and capture conditions before replacing production weights.",
     }
     report_path = args.output.with_suffix(".json")

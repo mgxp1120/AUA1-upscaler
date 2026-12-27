@@ -11,14 +11,14 @@ Quando IA e Temporal estão desligados, o aplicativo usa o caminho direto de pix
 ## Alterações desta revisão
 
 - A captura é obtida primeiro; depois, quando o VSync do AUA1 está ligado, o aplicativo aguarda o objeto de latência da swap chain antes de iniciar a cópia, os passes compute e o desenho daquele frame. Não há uma segunda espera antes de `Present`.
-- A espera pelo objeto de latência usa `MsgWaitForMultipleObjects` com timeout e bombeamento de mensagens, evitando manter a interface bloqueada indefinidamente quando a fila DXGI não avança. O modo VSync desligado não espera pelo objeto de latência. Quando o driver/Windows informa suporte, o aplicativo cria a swap chain com `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` e usa `DXGI_PRESENT_ALLOW_TEARING` somente com intervalo de sincronização zero.
-- A frequência do monitor é consultada pela API de configuração de displays do Windows (taxa racional, por exemplo 71,928 Hz) com fallback para `EnumDisplaySettingsW`; o painel usa temporização QPC para FPS, evitando a resolução limitada de `GetTickCount64`.
-- O mapa de movimento temporal passou a transportar vetor, confiança fotométrica e erro de correspondência por bloco. A confiança considera diferença entre o frame atual e o histórico, quantidade de textura local e evidência de deslocamento, sem alegar que sejam vetores de movimento fornecidos pelo jogo.
-- A composição temporal usa reprojeção, rejeição por confiança, recorte de histórico em YCoCg e comparação do erro antes do recorte. Isso reduz a influência de amostras antigas/disocluídas. O residual neural de luminância também é aplicado no eixo YCoCg, mantendo os componentes de crominância antes do clamp de gamut. O histórico passou de UNORM8 para RGBA16F para reduzir quantização acumulada.
-- O contador separa frames retirados da fila de captura, frames processados, chamadas `Present` concluídas e frames descartados/substituídos para manter a latência baixa. Esta última taxa é de submissões bem-sucedidas à swap chain, não uma leitura de scanout físico do monitor. Consultas timestamp assíncronas mostram o custo GPU de cópia, movimento, inferência, composição e desenho do overlay sem bloquear o caminho normal. A etapa de desenho termina antes de `Present`: não representa o tempo de scanout nem o atraso total de exibição.
+- O modo VSync desligado não espera pelo objeto de latência. Quando o driver/Windows informa suporte, o aplicativo cria a swap chain com `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` e usa `DXGI_PRESENT_ALLOW_TEARING` somente com intervalo de sincronização zero.
+- A frequência nominal do monitor é consultada pelo Windows e exibida no painel.
+- O contador separa frames retirados da fila de captura, frames processados e chamadas `Present` concluídas. Esta última taxa é de submissões bem-sucedidas à swap chain, não uma leitura de scanout físico do monitor. Consultas timestamp assíncronas mostram o custo GPU de cópia, movimento, inferência, composição e desenho do overlay sem bloquear o caminho normal. A etapa de desenho termina antes de `Present`: não representa o tempo de scanout nem o atraso total de exibição.
 - A interface ganhou tema escuro/claro e salva as principais preferências em `%LOCALAPPDATA%\\AUA1\\settings.ini`.
 - O CMake procura o FXC no Windows SDK e apresenta uma mensagem explícita quando o compilador HLSL não está instalado.
-- Foi adicionado um treinador opcional para gerar **pesos candidatos** do modelo Leve a partir de capturas de jogos. Ele não substitui os pesos oficiais automaticamente.
+- Os pesos Leve e Alta receberam fine-tuning controlado, mantendo as arquiteturas HLSL/D3D11 existentes. O treinador avançado gera candidatos e só promove pesos com melhoria na validação.
+- A inferência ganhou proteção adicional para contornos finos e estruturas HUD-like; é uma heurística de borda, não um detector semântico.
+- Foi adicionado um downloader de referências abertas 1080p, 1440p e alta resolução, com manifesto e atribuição por imagem.
 
 ## Compilar
 
@@ -36,53 +36,60 @@ Também é possível enviar o repositório ao GitHub e baixar o artefato `AUA1` 
 1. Abra o jogo em modo janela, em resolução inferior à do monitor (por exemplo, 1280×720 em um monitor 1920×1080).
 2. Abra `AUA1.exe`, selecione a janela e clique em **Iniciar**.
 3. `Ctrl+Alt+A` alterna o modo de IA. `Ctrl+Alt+S` encerra a captura.
-4. O VSync do AUA1 controla somente a apresentação do overlay. Ele não altera o VSync do jogo.
+4. Para testar o aprendizado, marque **Machine Learning online (beta)** antes de iniciar. Use IA Leve ou Alta para que os controles aprendidos afetem a reconstrução; o controle temporal só tem efeito quando Temporal também está ativado.
+5. O VSync do AUA1 controla somente a apresentação do overlay. Ele não altera o VSync do jogo.
 
-O modo Temporal é opcional e consome GPU adicional. A nova reprojeção é uma estimativa baseada somente na imagem capturada; sem profundidade, vetores reais por objeto, máscaras reativas e jitter fornecidos pelo jogo, não equivale a DLSS/FSR 4. Em GPUs modestas, compare com ele desligado antes de ativá-lo.
+O modo Temporal é opcional e consome GPU adicional. Em GPUs modestas, compare com ele desligado antes de ativá-lo.
 
-## Treinar com capturas de jogos
+## Machine Learning online por jogo (opcional / beta)
 
-O script `tools/train_game_dataset.py` treina um candidato compatível com a rede **Leve**. Ele recebe screenshots de referência em resolução alta, gera a entrada LR por redução 2× com média de área e separa treino/validação por pasta de captura quando existem múltiplas pastas; em datasets planos, separa por arquivo. Organize sequências de frames em pastas distintas para evitar vazamento entre treino e validação.
+A caixa **Machine Learning online (beta)** habilita um adaptador que aprende enquanto o jogo está aberto. O shader gera uma pequena observação 32×32 a cada 120 frames processados; uma fila assíncrona de três slots copia essa amostra para leitura, e uma thread de CPU calcula estatísticas de textura, movimento e contornos HUD-like. O micro-modelo atualiza seus coeficientes com SGD de taxa baixa e ajusta gradualmente quatro controles de composição: ganho do resíduo neural, proteção de bordas/HUD-like, confiança temporal e limite do resíduo.
 
-Organize uma pasta com pelo menos duas imagens de cenas diferentes, preferencialmente várias dezenas:
+O aprendizado é isolado da thread de renderização. Se a fila estiver ocupada, a amostra é descartada; o AUA1 não espera o treino nem faz readback em resolução completa. A opção vem desligada por padrão. Quando ativada, o perfil é salvo por executável em `%LOCALAPPDATA%\AUA1\profiles\<jogo>.exe.ini` e reutilizado na próxima sessão. Desmarcar a opção encerra a thread e interrompe as amostras.
 
-```text
-game_captures/
-  captura_01/
-    frame_0001.png
-    frame_0002.png
-  captura_02/
-    frame_0001.png
-    frame_0002.png
-  captura_03/
-    frame_0001.png
-  ...
-```
+**Limite importante:** o jogo não fornece ao overlay uma imagem-alvo em resolução nativa. Por isso, este beta aprende um perfil adaptativo de composição a partir de pseudo-rótulos de estrutura visual; ele **não retreina os pesos convolucionais Leve/Alta** e não consegue provar sozinho que cada atualização ficou mais próxima do nativo. A identificação HUD-like é uma heurística baseada em contornos/posição, não um detector semântico. O resultado deve ser comparado visualmente em cada jogo; em caso de artefatos, desligue o aprendizado e remova o arquivo de perfil correspondente para voltar aos controles padrão.
 
-Instale as dependências e execute:
+O custo adicional é uma amostragem 32×32 a cada 120 frames e uma pequena thread de CPU. O custo efetivo de GPU/FPS precisa ser medido na máquina de destino; não há benchmark de RX 560 neste pacote.
+
+## Treinamento avançado e referências de jogos
+
+O treinador `tools/train_advanced.py` ajusta **Leve e Alta** preservando exatamente os formatos de pesos que os shaders já consomem. Ele parte dos pesos embarcados e treina com pares HR/LR em escala 2×. As degradações são variadas (BOX, bilinear, bicúbica e Lanczos, blur leve, compressão JPEG ocasional e ruído controlado), com flips/rotações/brilho/contraste e painéis/textos/mapas HUD sintéticos supervisionados por máscara. As perdas dão maior importância aos traços HUD sintéticos e a regiões de alta frequência.
+
+O pacote inclui um downloader opcional de referências com licença aberta, em `tools/fetch_reference_dataset.py`. Ele busca screenshots no Wikimedia Commons de SuperTuxKart, FlightGear, OpenTTD e 0 A.D., em resoluções 1080p, 1440p e alta resolução. As imagens não são redistribuídas dentro do ZIP: são baixadas na máquina do usuário e registradas em `training_data/external/dataset_manifest.json`. Veja `training_data/SOURCES.md` para páginas de origem, criadores e licenças.
+
+Instale as dependências de treino (não são necessárias para executar/compilar o aplicativo) e baixe as referências:
 
 ```powershell
-python -m pip install numpy scikit-image
-python tools/train_game_dataset.py --dataset game_captures --steps 12000 --samples-per-image 12000
+python -m pip install numpy pillow scikit-image torch
+python tools/fetch_reference_dataset.py
 ```
 
-O resultado padrão é gravado em `artifacts/weights_game_candidate.hlsli`, acompanhado de um relatório JSON. O script mede o erro de reconstrução no conjunto de validação e compara o candidato ao baseline bilinear.
+Adicione capturas suas de outras cenas/jogos em `training_data/external` para diversificar o conjunto. Para treinar os dois modelos:
 
-**Os pesos oficiais `src/weights.hlsli` não são alterados.** O PSNR de validação, sozinho, não prova que o candidato supera o modelo atual em todos os jogos. Antes de promover pesos, compare as duas versões com as mesmas cenas, resoluções e configurações. O treinador atual cobre somente o modelo Leve, não treina o modelo Alta e não produz reconhecimento semântico.
+```powershell
+python tools/train_advanced.py --dataset training_data/external --model both --steps 2500 --samples-per-image 5000 --batch-size 128 --device auto --promote
+```
+
+`--device auto` usa CUDA quando o PyTorch encontra suporte; caso contrário, usa CPU. O treinador separa treino/validação por arquivo/cena, gera pesos candidatos e só substitui os pesos de produção com `--promote` quando o PSNR ponderado de HUD/arestas melhora pelo menos 0,03 dB, a regressão do PSNR geral não passa de 0,02 dB e o proxy de HUD não regride mais de 0,25 dB. Para datasets pequenos, não interprete o PSNR como garantia para todos os jogos.
+
+`tools/train_game_dataset.py` é o treinador legado, restrito ao modelo Leve. Para treino atual, prefira `tools/train_advanced.py`.
+
+### Ajuste já aplicado neste pacote
+
+O ajuste local foi feito em CPU usando amostras fotográficas de `scikit-image` e HUD sintético (não houve download de screenshots reais de jogos neste ambiente). A validação interna atualizada registrou +0,083 dB de ganho ponderado e +0,108 dB no proxy de HUD para Leve (com variação geral de -0,009 dB), e +0,065 dB ponderado / +0,075 dB HUD para Alta. Os pesos foram promovidos após esses resultados. Esses números **não são benchmarks de jogos** nem comprovam qualidade nativa em 1080p/1440p/4K. Consulte `TRAINING_REPORT.md` para detalhes e limites.
+
+### Princípios inspirados em super-resolução temporal
+
+O fluxo de treino usa referências HR, degradações variadas e validação separada. Isso segue princípios gerais usados em super-resolução moderna. Uma integração nativa como DLSS também pode receber vetores de movimento reais, jitter subpixel, histórico de frames e outras informações internas do motor; um overlay externo que captura apenas a janela não tem acesso garantido a esses dados. O AUA1 estima movimento a partir dos pixels capturados, então não é uma implementação equivalente ao DLSS. Referências técnicas: [NVIDIA — DLSS 2.0 Under the Hood](https://www.nvidia.com/en-us/geforce/news/dlss2-ai-game-performance/), [NVIDIA — How DLSS works](https://www.nvidia.com/en-us/geforce/technologies/dlss/), [ICCV — Efficient Neural Supersampling on a Novel Gaming Dataset](https://openaccess.thecvf.com/content/ICCV2023/papers/Mercier_Efficient_Neural_Supersampling_on_a_Novel_Gaming_Dataset_ICCV_2023_paper.pdf).
 
 ## Limitações conhecidas
 
 - A rede embarcada reconstrói resíduos de luminância; ela não é uma rede de segmentação ou classificação de HUD/personagens/cenários.
-- Não há profundidade, vetores de movimento fornecidos pelos jogos, máscaras reativas ou jitter de câmera. A estimativa temporal por bloco é aproximada e pode falhar em cortes, movimentos rápidos, objetos parcialmente oclusos e mudanças fortes de iluminação. A confiança reduz a acumulação nesses casos, mas não elimina todos os artefatos.
-- O dataset de jogos não está incluído. Nenhum peso oficial foi retreinado nesta revisão.
-- O FPS e a fluidez reais precisam ser medidos no Windows, no jogo e na GPU de destino. A taxa de atualização agora é consultada como valor racional do display quando disponível e os intervalos de FPS usam QPC. A taxa `Present` conta chamadas bem-sucedidas à swap chain. As consultas timestamp medem tempo de execução GPU por etapa (a etapa Captura mede a cópia de textura, não a espera WGC; Desenho termina antes de `Present`), mas o painel não calcula latência total de ponta a ponta nem tempo físico de scanout. Não foram inventados benchmarks.
+- Não há vetores de movimento fornecidos pelos jogos. A estimativa temporal é aproximada e pode falhar em cortes, movimentos rápidos e mudanças fortes de iluminação.
+- O dataset baixado não é embutido no repositório por questões de licença/tamanho. O ajuste aplicado neste pacote usou imagens fotográficas de demonstração e HUD sintético; a validação em screenshots de jogos reais ainda é necessária.
+- O FPS e a fluidez reais precisam ser medidos no Windows, no jogo e na GPU de destino. A taxa `Present` conta chamadas bem-sucedidas à swap chain. As consultas timestamp medem tempo de execução GPU por etapa (a etapa Captura mede a cópia de textura, não a espera WGC; Desenho termina antes de `Present`), mas o painel não calcula latência total de ponta a ponta nem tempo físico de scanout. Não foram inventados benchmarks.
 - HDR e tela cheia exclusiva não são suportados.
 
 ## Validação
 
-A validação automática do GitHub Actions compila os shaders com FXC e o executável com MSVC em Windows. Este pacote foi inspecionado e teve o treinador Python executado em um dataset sintético pequeno neste ambiente, mas o build Windows, a renderização DXGI e os testes de FPS precisam ser confirmados no runner Windows e no PC de destino.
-
-## Referências técnicas (inspiração, não integração direta)
-
-- [NVIDIA DLSS 4.5 — Super Resolution](https://developer.nvidia.com/blog/nvidia-dlss-4-5-delivers-super-resolution-upgrades-and-new-dynamic-multi-frame-generation/): referência para reconstrução temporal e uso de contexto/motion data. O AUA1 não reproduz o transformer proprietário nem seu treinamento.
-- [AMD FSR Upscaling 4.1.2 — GPUOpen](https://gpuopen.com/manuals/fsr_sdk/techniques/super-resolution-ml/): referência para entradas temporais, vetores de movimento, exposição e integração. O SDK atual requer HLSL CS 6.6 em DirectX 12 ou SPIR-V 1.5 em Vulkan e distribuição binária assinada; o AUA1 permanece em Direct3D 11 / Shader Model 5 para preservar compatibilidade com GPUs mais antigas, portanto implementa princípios próprios e não incorpora o runtime FSR 4.
+A validação automática do GitHub Actions compila os shaders com FXC e o executável com MSVC em Windows. Este pacote teve testes Python locais e round-trip de exportação HLSL dos dois modelos. O build Windows/FXC, a renderização DXGI e os testes de FPS precisam ser confirmados no runner Windows e no PC de destino; este ambiente não dispõe de MSVC/FXC nem de sessão DXGI.

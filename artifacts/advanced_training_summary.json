@@ -1,0 +1,90 @@
+{
+  "reports": [
+    {
+      "model": "leve",
+      "training_device": "cpu",
+      "training_images": [
+        "skimage:astronaut",
+        "skimage:camera",
+        "skimage:coffee",
+        "skimage:chelsea",
+        "skimage:coins",
+        "skimage:rocket",
+        "skimage:immunohistochemistry",
+        "skimage:grass",
+        "skimage:page"
+      ],
+      "validation_images": [
+        "skimage:moon",
+        "skimage:hubble_deep_field"
+      ],
+      "patch_count_train": 14400,
+      "patch_count_validation": 2048,
+      "steps": 700,
+      "batch_size": 128,
+      "seed": 20261227,
+      "hud_probability": 0.72,
+      "validation": {
+        "shipping_model_residual_psnr_db": 31.270016093865852,
+        "candidate_residual_psnr_db": 31.261492221662266,
+        "candidate_gain_db": -0.00852387220358608,
+        "shipping_model_weighted_mse": 0.002035794156345478,
+        "candidate_weighted_mse": 0.00199747831473356,
+        "shipping_model_hud_proxy_psnr_db": 14.340281231693213,
+        "candidate_hud_proxy_psnr_db": 14.448180810885852,
+        "hud_proxy_gain_db": 0.10789957919263848,
+        "bilinear_residual_psnr_db": 28.402634669823495,
+        "candidate_weighted_gain_db": 0.08251790236822387
+      },
+      "candidate_weights": "artifacts/weights_leve_candidate.hlsli",
+      "production_weights_replaced": true,
+      "dataset_note": "Starter mode uses scikit-image sample photographs plus synthetic HUD overlays; this is not a substitute for real, diverse gameplay captures.",
+      "production_backup": "artifacts/backups/weights_leve_original_from_upload.hlsli",
+      "promotion_criteria": "weighted gain >= 0.03 dB; global residual PSNR regression <= 0.02 dB; HUD proxy regression >= -0.25 dB"
+    },
+    {
+      "model": "alta",
+      "training_device": "cpu",
+      "training_images": [
+        "skimage:astronaut",
+        "skimage:camera",
+        "skimage:coffee",
+        "skimage:chelsea",
+        "skimage:coins",
+        "skimage:rocket",
+        "skimage:immunohistochemistry",
+        "skimage:grass",
+        "skimage:page"
+      ],
+      "validation_images": [
+        "skimage:moon",
+        "skimage:hubble_deep_field"
+      ],
+      "patch_count_train": 4050,
+      "patch_count_validation": 2048,
+      "steps": 120,
+      "batch_size": 32,
+      "seed": 20261227,
+      "hud_probability": 0.72,
+      "validation": {
+        "shipping_model_residual_psnr_db": 28.98706742879878,
+        "candidate_residual_psnr_db": 29.024341211043925,
+        "candidate_gain_db": 0.037273782245144105,
+        "shipping_model_weighted_mse": 0.0033523366701429555,
+        "candidate_weighted_mse": 0.0033026633271418383,
+        "candidate_weighted_gain_db": 0.06483323639187688,
+        "shipping_model_hud_proxy_psnr_db": 14.66759027665467,
+        "candidate_hud_proxy_psnr_db": 14.742358678912657,
+        "hud_proxy_gain_db": 0.07476840225798753,
+        "bilinear_residual_psnr_db": 27.7340263885501
+      },
+      "candidate_weights": "artifacts/weights_alta_candidate.hlsli",
+      "production_weights_replaced": true,
+      "promotion_criteria": "unweighted residual PSNR regression <= 0.02 dB; weighted HUD/edge PSNR gain >= minimum_gain_db; HUD-proxy regression >= -0.25 dB",
+      "dataset_note": "Starter mode uses scikit-image sample photographs plus synthetic HUD overlays; this is not a substitute for real, diverse gameplay captures.",
+      "production_backup": "artifacts/backups/weights_alta_before_advanced.hlsli"
+    }
+  ],
+  "validation_protocol": "File-level held-out split (moon and hubble_deep_field); no flips, rotations, brightness or contrast augmentation in validation; 1024 patches per validation image.",
+  "note": "Leve improves weighted HUD/edge and HUD-proxy metrics with a 0.009 dB general residual PSNR reduction (inside the 0.02 dB guardrail). Alta was retrained from the uploaded original weights with the exact [-1, 1] input normalization used in cs_h1, and improves general, weighted and HUD metrics. These are not game benchmarks; real screenshots and Windows GPU runtime validation are still required."
+}

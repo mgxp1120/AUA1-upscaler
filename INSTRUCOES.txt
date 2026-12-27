@@ -14,15 +14,34 @@ ALTERAÇÕES INCLUÍDAS
 - Frequência nominal do monitor, contadores separados de captura/processamento/Present e consultas timestamp não bloqueantes para cópia, movimento, IA, composição e desenho.
 - Tema escuro/claro e persistência de configurações em %LOCALAPPDATA%\AUA1\settings.ini.
 - Busca mais robusta do FXC no CMake.
-- Ferramenta de treinamento offline tools/train_game_dataset.py para gerar candidato HLSL do modelo Leve a partir de screenshots.
+- Fine-tuning dos pesos Leve/Alta, mantendo os formatos e a topologia HLSL existentes.
+- Treinador Alta corrigido para corresponder à normalização de entrada real do shader `cs_h1` (`[-1, 1]`).
+- Proteção heurística de contornos finos/HUD-like na composição.
+- tools/train_advanced.py: treinamento com degradações variadas e HUD sintético supervisionado.
+- tools/fetch_reference_dataset.py: download opcional de referências abertas em 1080p, 1440p e alta resolução, com manifesto de atribuição/licença.
 
 PESOS
-- src/weights.hlsli e src/weights_hq.hlsli foram preservados.
-- O treinador novo grava pesos candidatos e relatório em artifacts/; ele não sobrescreve os pesos do aplicativo.
-- O modelo continua operando em luminância. Não foi implementada classificação semântica nem segmentação real de HUD/personagens/cenários.
+- src/weights.hlsli e src/weights_hq.hlsli incluem fine-tuning interno promovido após melhora na validação sintética/fotográfica. Backups e relatórios ficam em artifacts/.
+- Resultados internos: Leve +0,083 dB ponderado (proxy HUD +0,108 dB; PSNR geral -0,009 dB); Alta +0,065 dB ponderado (proxy HUD +0,075 dB). Não são benchmarks de jogos.
+- A rede continua operando em luminância. HUD é priorizado por perda sintética/heurística de contorno, não por classificador semântico.
+
+TREINO OPCIONAL NO PC
+1. python -m pip install numpy pillow scikit-image torch
+2. python tools/fetch_reference_dataset.py
+3. Adicione screenshots HR de outras cenas/jogos em training_data/external.
+4. python tools/train_advanced.py --dataset training_data/external --model both --steps 2500 --samples-per-image 5000 --batch-size 128 --device auto --promote
 
 VALIDAÇÃO PENDENTE
 - Este ambiente não dispõe de MSVC, Windows SDK/FXC ou uma sessão DXGI real.
 - A compilação final precisa ser verificada no GitHub Actions Windows.
-- FPS, frame pacing, tearing, qualidade visual, temporal e VRAM precisam ser medidos no PC/jogo de destino.
+- O treino com screenshots reais de jogos, FPS, frame pacing, tearing, qualidade visual, temporal e VRAM precisam ser medidos no PC/jogo de destino. O ambiente desta edição não conseguiu baixar as referências externas; o downloader incluído faz essa etapa no PC com internet.
 - Não foram declarados ganhos de FPS ou qualidade que não tenham sido medidos.
+
+
+MACHINE LEARNING ONLINE (OPCIONAL / BETA)
+- Marque "Machine Learning online (beta)" antes de iniciar o jogo para ativar o aprendizado adaptativo. A opção fica desmarcada por padrão. Para ver efeito na imagem, use IA Leve ou Alta; a parte temporal só atua com Temporal ativado.
+- O AUA1 coleta somente uma observação 32x32 a cada 120 frames; a cópia para CPU é assíncrona, limitada a três slots, e o aprendizado roda em thread separada. Se não houver slot livre, a amostra é ignorada.
+- O adaptador aprende um perfil do executável e ajusta gradualmente ganho neural, proteção HUD-like, confiança temporal e limite do resíduo.
+- Perfis persistentes ficam em %LOCALAPPDATA%\AUA1\profiles. Desmarcar a caixa encerra o aprendizado.
+- Limite: não há imagem nativa de referência fornecida pelo jogo. O beta usa pseudo-rótulos derivados de textura/movimento/contornos; não atualiza os pesos convolucionais Leve/Alta e não garante melhora objetiva em todos os jogos. HUD-like é heurístico, não detecção semântica.
+- O custo real de FPS/GPU ainda precisa ser medido no PC de destino.

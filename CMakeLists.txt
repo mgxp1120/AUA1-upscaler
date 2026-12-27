@@ -34,7 +34,7 @@ if(NOT FXC)
 endif()
 
 set(SHADER_ENTRIES
-  cs_motion cs_conv1 cs_conv2 cs_temporal cs_h1 cs_h2 cs_h3
+  cs_motion cs_conv1 cs_conv2 cs_temporal cs_learn cs_h1 cs_h2 cs_h3
   vs_main ps_sharp ps_cursor)
 set(HEADERS)
 foreach(shader IN LISTS SHADER_ENTRIES)

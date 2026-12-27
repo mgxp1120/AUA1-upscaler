@@ -1,0 +1,42 @@
+{
+  "model": "leve",
+  "training_device": "cpu",
+  "training_images": [
+    "skimage:astronaut",
+    "skimage:camera",
+    "skimage:coffee",
+    "skimage:chelsea",
+    "skimage:coins",
+    "skimage:rocket",
+    "skimage:immunohistochemistry",
+    "skimage:grass",
+    "skimage:page"
+  ],
+  "validation_images": [
+    "skimage:moon",
+    "skimage:hubble_deep_field"
+  ],
+  "patch_count_train": 14400,
+  "patch_count_validation": 2048,
+  "steps": 700,
+  "batch_size": 128,
+  "seed": 20261227,
+  "hud_probability": 0.72,
+  "validation": {
+    "shipping_model_residual_psnr_db": 31.270016093865852,
+    "candidate_residual_psnr_db": 31.261492221662266,
+    "candidate_gain_db": -0.00852387220358608,
+    "shipping_model_weighted_mse": 0.002035794156345478,
+    "candidate_weighted_mse": 0.00199747831473356,
+    "shipping_model_hud_proxy_psnr_db": 14.340281231693213,
+    "candidate_hud_proxy_psnr_db": 14.448180810885852,
+    "hud_proxy_gain_db": 0.10789957919263848,
+    "bilinear_residual_psnr_db": 28.402634669823495,
+    "candidate_weighted_gain_db": 0.08251790236822387
+  },
+  "candidate_weights": "artifacts/weights_leve_candidate.hlsli",
+  "production_weights_replaced": true,
+  "dataset_note": "Starter mode uses scikit-image sample photographs plus synthetic HUD overlays; this is not a substitute for real, diverse gameplay captures.",
+  "production_backup": "artifacts/backups/weights_leve_original_from_upload.hlsli",
+  "promotion_criteria": "weighted gain >= 0.03 dB; global residual PSNR regression <= 0.02 dB; HUD proxy regression >= -0.25 dB"
+}
