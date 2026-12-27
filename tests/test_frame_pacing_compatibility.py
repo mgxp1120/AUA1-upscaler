@@ -21,7 +21,10 @@ class FramePacingCompatibilityTests(unittest.TestCase):
     def test_overlay_presentation_is_nonblocking_and_latency_limited(self):
         self.assertIn("DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT", self.main)
         self.assertIn("SetMaximumFrameLatency(1)", self.main)
-        self.assertIn("chain->Present(syncEnabled() ? 1 : 0, DXGI_PRESENT_DO_NOT_WAIT)", self.main)
+        self.assertIn("chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT)", self.main)
+        self.assertNotIn("Present(syncEnabled() ? 1 : 0", self.main)
+        self.assertIn("Ritmo adaptativo", self.main)
+        self.assertIn("GetFrameLatencyWaitableObject", self.main)
         self.assertIn("DXGI_ERROR_WAS_STILL_DRAWING", self.main)
 
     def test_wgc_free_threaded_device_context_is_multithread_protected(self):
