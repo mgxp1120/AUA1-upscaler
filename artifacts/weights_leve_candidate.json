@@ -10,33 +10,42 @@
     "skimage:rocket",
     "skimage:immunohistochemistry",
     "skimage:grass",
-    "skimage:page"
+    "skimage:brick",
+    "skimage:gravel",
+    "skimage:cell",
+    "skimage:retina",
+    "skimage:clock",
+    "skimage:horse",
+    "skimage:binary_blobs",
+    "skimage:checkerboard"
   ],
   "validation_images": [
     "skimage:moon",
-    "skimage:hubble_deep_field"
+    "skimage:hubble_deep_field",
+    "skimage:page",
+    "skimage:colorwheel"
   ],
-  "patch_count_train": 14400,
-  "patch_count_validation": 2048,
-  "steps": 700,
-  "batch_size": 128,
+  "patch_count_train": 24000,
+  "patch_count_validation": 4096,
+  "steps": 800,
+  "batch_size": 192,
   "seed": 20261227,
-  "hud_probability": 0.72,
+  "hud_probability": 0.82,
   "validation": {
-    "shipping_model_residual_psnr_db": 31.270016093865852,
-    "candidate_residual_psnr_db": 31.261492221662266,
-    "candidate_gain_db": -0.00852387220358608,
-    "shipping_model_weighted_mse": 0.002035794156345478,
-    "candidate_weighted_mse": 0.00199747831473356,
-    "shipping_model_hud_proxy_psnr_db": 14.340281231693213,
-    "candidate_hud_proxy_psnr_db": 14.448180810885852,
-    "hud_proxy_gain_db": 0.10789957919263848,
-    "bilinear_residual_psnr_db": 28.402634669823495,
-    "candidate_weighted_gain_db": 0.08251790236822387
+    "shipping_model_residual_psnr_db": 16.6713827691105,
+    "candidate_residual_psnr_db": 17.169201744665298,
+    "candidate_gain_db": 0.4978189755547966,
+    "shipping_model_weighted_mse": 0.04892997471260043,
+    "candidate_weighted_mse": 0.033513106027835145,
+    "candidate_weighted_gain_db": 1.6436031077011641,
+    "shipping_model_hud_proxy_psnr_db": 11.81822397804501,
+    "candidate_hud_proxy_psnr_db": 13.680739143124159,
+    "hud_proxy_gain_db": 1.8625151650791487,
+    "bilinear_residual_psnr_db": 16.02840403346541
   },
   "candidate_weights": "artifacts/weights_leve_candidate.hlsli",
   "production_weights_replaced": true,
+  "promotion_criteria": "unweighted residual PSNR regression <= 0.02 dB; weighted HUD/edge PSNR gain >= minimum_gain_db; HUD-proxy regression >= -0.25 dB",
   "dataset_note": "Starter mode uses scikit-image sample photographs plus synthetic HUD overlays; this is not a substitute for real, diverse gameplay captures.",
-  "production_backup": "artifacts/backups/weights_leve_original_from_upload.hlsli",
-  "promotion_criteria": "weighted gain >= 0.03 dB; global residual PSNR regression <= 0.02 dB; HUD proxy regression >= -0.25 dB"
+  "production_backup": "artifacts/backups/weights_leve_before_advanced.hlsli"
 }

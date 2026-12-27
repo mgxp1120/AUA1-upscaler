@@ -159,13 +159,13 @@ public:
 
 HWND ui, list, sharpBox, aiBox, tmpBox, startBtn, status, game, overlay;
 std::vector<HWND> windows;
-HWND resBox, fpsBox, vsBox, themeBox, learnBox, learnStatus;
+HWND resBox, fpsBox, themeBox, learnBox, learnStatus;
 com_ptr<ID3D11ComputeShader> h1, h2, h3, learnShader;
 RECT orig;
-bool resized, dirty, tearingSupported;
+bool resized, dirty;
 UINT monitorRefreshHz;
 int captures, processedFrames, shown, hudW, hudH;
-HANDLE frameEvent, vsync;
+HANDLE frameEvent;
 HBRUSH uiBrush;
 bool darkTheme = true;
 std::wstring settingsFile;
@@ -183,7 +183,7 @@ UINT learningFrameCounter = 0;
 size_t nextLearningReadback = 0;
 com_ptr<ID3D11Device> dev;
 com_ptr<ID3D11DeviceContext> ctx;
-com_ptr<IDXGISwapChain2> chain;
+com_ptr<IDXGISwapChain1> chain;
 com_ptr<ID3D11RenderTargetView> rtv;
 com_ptr<ID3D11ComputeShader> motion, conv1, conv2, temporal;
 com_ptr<ID3D11VertexShader> vs;
@@ -401,13 +401,13 @@ void saveSettings() {
     write(L"AI", std::max(0, sel(aiBox)));
     write(L"FPS", std::max(0, sel(fpsBox)));
     write(L"Temporal", IsDlgButtonChecked(ui, 4) == BST_CHECKED);
-    write(L"VSync", IsDlgButtonChecked(ui, 5) == BST_CHECKED);
     write(L"DarkTheme", darkTheme ? 1 : 0);
     write(L"OnlineLearning", IsDlgButtonChecked(ui, 7) == BST_CHECKED);
 }
 
 void loadSettings() {
     if (settingsFile.empty()) return;
+    // Legacy VSync values are intentionally ignored; overlay sync is no longer configurable.
     auto pick = [&](HWND control, PCWSTR key, int fallback, int count) {
         int value = GetPrivateProfileIntW(L"Settings", key, fallback, settingsFile.c_str());
         if (value < 0 || value >= count) value = fallback;
@@ -418,7 +418,6 @@ void loadSettings() {
     pick(aiBox, L"AI", 1, 3);
     pick(fpsBox, L"FPS", 1, 3);
     CheckDlgButton(ui, 4, GetPrivateProfileIntW(L"Settings", L"Temporal", 0, settingsFile.c_str()) ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(ui, 5, GetPrivateProfileIntW(L"Settings", L"VSync", 1, settingsFile.c_str()) ? BST_CHECKED : BST_UNCHECKED);
     darkTheme = GetPrivateProfileIntW(L"Settings", L"DarkTheme", 1, settingsFile.c_str()) != 0;
     CheckDlgButton(ui, 7, GetPrivateProfileIntW(L"Settings", L"OnlineLearning", 0, settingsFile.c_str())
         ? BST_CHECKED : BST_UNCHECKED);
@@ -474,8 +473,6 @@ void stop() {
     MagShowSystemCursor(TRUE);
     if (overlay) DestroyWindow(overlay);
     overlay = nullptr; rtv = nullptr; chain = nullptr;
-    if (vsync) CloseHandle(vsync);
-    vsync = nullptr;
     if (ctx) {
         gpuProfiler.abandon(ctx.get());
         ctx->ClearState(); ctx->Flush();
@@ -548,25 +545,17 @@ void start() {
     check_hresult(dev.as<IDXGIDevice>()->GetAdapter(ad.put()));
     com_ptr<IDXGIFactory2> fac;
     check_hresult(ad->GetParent(IID_PPV_ARGS(fac.put())));
-    tearingSupported = false;
-    com_ptr<IDXGIFactory5> fac5;
-    if (SUCCEEDED(fac->QueryInterface(IID_PPV_ARGS(fac5.put())))) {
-        BOOL allowTearing = FALSE;
-        if (SUCCEEDED(fac5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-                &allowTearing, sizeof allowTearing)))
-            tearingSupported = allowTearing == TRUE;
-    }
-    UINT swapFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-    if (tearingSupported) swapFlags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    // The overlay deliberately does not run its own VSync clock. Game VSync
+    // controls the source cadence; the overlay submits the newest captured frame
+    // with SyncInterval=0 so a second, independent refresh wait cannot create
+    // uneven frame pacing in games with different presentation schedules.
+    constexpr UINT swapFlags = 0;
     DXGI_SWAP_CHAIN_DESC1 sc{UINT(mw), UINT(mh), DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, {1, 0},
         DXGI_USAGE_RENDER_TARGET_OUTPUT, 2, DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_FLIP_DISCARD,
         DXGI_ALPHA_MODE_IGNORE, swapFlags};
     com_ptr<IDXGISwapChain1> s1;
     check_hresult(fac->CreateSwapChainForHwnd(dev.get(), overlay, &sc, nullptr, nullptr, s1.put()));
-    chain = s1.as<IDXGISwapChain2>();
-    check_hresult(chain->SetMaximumFrameLatency(1));
-    vsync = chain->GetFrameLatencyWaitableObject();
-    if (!vsync) check_hresult(E_FAIL);
+    chain = s1;
     com_ptr<ID3D11Texture2D> back;
     check_hresult(chain->GetBuffer(0, IID_PPV_ARGS(back.put())));
     check_hresult(dev->CreateRenderTargetView(back.get(), nullptr, rtv.put()));
@@ -767,10 +756,10 @@ void present(bool cursorOn) {
     ctx->OMSetBlendState(nullptr, nullptr, ~0u);
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
     gpuProfiler.endStage(ctx.get(), GpuStage::Presentation);
-    const bool syncToVBlank = IsDlgButtonChecked(ui, 5) == BST_CHECKED;
-    const UINT presentFlags = (!syncToVBlank && tearingSupported)
-        ? DXGI_PRESENT_ALLOW_TEARING : 0;
-    check_hresult(chain->Present(syncToVBlank ? 1 : 0, presentFlags));
+    // Present the most recent overlay frame without imposing a second VSync.
+    // No ALLOW_TEARING flag is requested: the windowed desktop compositor
+    // remains responsible for composing the transparent overlay.
+    check_hresult(chain->Present(0, 0));
     gpuProfiler.endFrame(ctx.get());
     shown++;
 }
@@ -844,24 +833,8 @@ void tick() {
     MagShowSystemCursor(FALSE);
 
     if (frame || (W && (moved || dirty))) {
-        const bool syncToVBlank = IsDlgButtonChecked(ui, 5) == BST_CHECKED;
-        if (syncToVBlank && vsync) {
-            // DXGI recommends waiting before starting rendering for this frame.
-            // Capture is already ready, so this avoids both a premature vblank wait
-            // and a second frame-latency wait at Present.
-            const DWORD waitResult = WaitForSingleObject(vsync, 1000);
-            if (waitResult == WAIT_TIMEOUT) {
-                pendingFrame = frame;
-                dirty = true;
-                return;
-            }
-            if (waitResult == WAIT_FAILED) {
-                DWORD error = GetLastError();
-                if (!error) error = ERROR_GEN_FAILURE;
-                check_hresult(HRESULT_FROM_WIN32(error));
-            }
-        }
-        // A newer capture may have arrived while the swap chain was back-pressured.
+        // Do not wait for an overlay-specific vblank/frame-latency object here.
+        // A newer capture may have arrived while other work was in progress.
         while (auto f = pool.TryGetNextFrame()) {
             frame = f;
             captures++;
@@ -884,10 +857,8 @@ void tick() {
         const wchar_t* names[]{L"Desligada", L"Leve", L"Alta"};
         wchar_t t[256];
         swprintf_s(t, 256,
-            L"Captura %.0f | IA %.0f | Present %.0f FPS | Monitor %u Hz\n%dx%d -> %dx%d | IA %ls | VSync %ls%s\nGPU ms: captura %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f",
+            L"Captura %.0f | IA %.0f | Present %.0f FPS | Monitor %u Hz\n%dx%d -> %dx%d | IA %ls | Overlay sem VSync próprio\nGPU ms: captura %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f",
             captureFps, processFps, displayFps, monitorRefreshHz, W, H, DW, DH, names[sel(aiBox)],
-            IsDlgButtonChecked(ui, 5) ? L"ligado" : L"desligado",
-            (!IsDlgButtonChecked(ui, 5) && tearingSupported) ? L" | tearing" : L"",
             gpuProfiler.milliseconds(GpuStage::Capture), gpuProfiler.milliseconds(GpuStage::Motion),
             gpuProfiler.milliseconds(GpuStage::Neural), gpuProfiler.milliseconds(GpuStage::Composite),
             gpuProfiler.milliseconds(GpuStage::Presentation));
@@ -1011,18 +982,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     aiBox = combo(L"IA (Ctrl+Alt+A):", 118, {L"Desligada", L"Leve", L"Alta (mais pesada)"}, 1);
     fpsBox = combo(L"Contador:", 151, {L"Desligado", L"Só FPS", L"Detalhado"}, 1);
     tmpBox = ctl(L"BUTTON", L"Temporal (custa GPU)", BS_AUTOCHECKBOX, 105, 186, 145, 24, 4);
-    vsBox = ctl(L"BUTTON", L"VSync", BS_AUTOCHECKBOX, 265, 186, 100, 24, 5);
+    ctl(L"STATIC", L"⚠️ Recomendado: ativar o VSync dentro do jogo.", 0, 12, 210, 398, 22, 0);
     CheckDlgButton(ui, 4, BST_UNCHECKED); // opt-in: avoids motion + temporal passes by default
-    CheckDlgButton(ui, 5, BST_CHECKED);
-    ctl(L"STATIC", L"Tema:", 0, 12, 222, 55, 22, 0);
-    themeBox = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 105, 218, 285, 120, 6);
+    ctl(L"STATIC", L"Tema:", 0, 12, 238, 55, 22, 0);
+    themeBox = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 105, 234, 285, 120, 6);
     SendMessageW(themeBox, CB_ADDSTRING, 0, LPARAM(L"Escuro"));
     SendMessageW(themeBox, CB_ADDSTRING, 0, LPARAM(L"Claro"));
     SendMessageW(themeBox, CB_SETCURSEL, 0, 0);
-    learnBox = ctl(L"BUTTON", L"Machine Learning online (beta)", BS_AUTOCHECKBOX, 105, 250, 250, 24, 7);
-    learnStatus = ctl(L"STATIC", L"ML online: desligado (aprendizado opcional)", 0, 12, 276, 398, 22, 0);
-    startBtn = ctl(L"BUTTON", L"Iniciar", 0, 12, 305, 398, 36, 2);
-    status = ctl(L"STATIC", L"Deixe o jogo em modo janela e clique em Iniciar.", 0, 12, 350, 398, 78, 0);
+    learnBox = ctl(L"BUTTON", L"Machine Learning online (beta)", BS_AUTOCHECKBOX, 105, 265, 250, 24, 7);
+    learnStatus = ctl(L"STATIC", L"ML online: desligado (aprendizado opcional)", 0, 12, 291, 398, 22, 0);
+    startBtn = ctl(L"BUTTON", L"Iniciar", 0, 12, 320, 398, 36, 2);
+    status = ctl(L"STATIC", L"Deixe o jogo em modo janela e clique em Iniciar.", 0, 12, 365, 398, 72, 0);
     loadSettings();
     applyTheme();
     RegisterHotKey(ui, 1, MOD_CONTROL | MOD_ALT, 'S');

@@ -8,21 +8,20 @@ COMPILAÇÃO
 3. Ou envie o repositório ao GitHub e baixe o artefato AUA1 no workflow Actions/build.
 
 ALTERAÇÕES INCLUÍDAS
-- Espera pelo frame-latency waitable object após obter a captura e antes dos comandos GPU do frame, sem espera duplicada em Present.
-- Modo VSync desligado sem espera artificial de frame latency.
-- Tearing habilitado apenas quando suportado pelo DXGI e com SyncInterval zero.
+- Removido VSync próprio do overlay: sem espera no frame-latency waitable object e sem `Present(1)`; apresentação com `Present(0, 0)` para evitar uma segunda cadência independente do jogo.
+- Aviso na interface: "⚠️ Recomendado: ativar o VSync dentro do jogo." O AUA1 não altera o VSync do jogo.
 - Frequência nominal do monitor, contadores separados de captura/processamento/Present e consultas timestamp não bloqueantes para cópia, movimento, IA, composição e desenho.
 - Tema escuro/claro e persistência de configurações em %LOCALAPPDATA%\AUA1\settings.ini.
 - Busca mais robusta do FXC no CMake.
 - Fine-tuning dos pesos Leve/Alta, mantendo os formatos e a topologia HLSL existentes.
 - Treinador Alta corrigido para corresponder à normalização de entrada real do shader `cs_h1` (`[-1, 1]`).
 - Proteção heurística de contornos finos/HUD-like na composição.
-- tools/train_advanced.py: treinamento com degradações variadas e HUD sintético supervisionado.
+- tools/train_advanced.py: treinamento com degradações variadas, HUD sintético supervisionado e miras centrais (círculos, cruzes, gaps e pontos), com amostragem focada em HUD.
 - tools/fetch_reference_dataset.py: download opcional de referências abertas em 1080p, 1440p e alta resolução, com manifesto de atribuição/licença.
 
 PESOS
 - src/weights.hlsli e src/weights_hq.hlsli incluem fine-tuning interno promovido após melhora na validação sintética/fotográfica. Backups e relatórios ficam em artifacts/.
-- Resultados internos: Leve +0,083 dB ponderado (proxy HUD +0,108 dB; PSNR geral -0,009 dB); Alta +0,065 dB ponderado (proxy HUD +0,075 dB). Não são benchmarks de jogos.
+- Resultados internos finais: Leve +1,644 dB ponderado (proxy HUD +1,863 dB; PSNR geral +0,498 dB); Alta +0,106 dB ponderado (proxy HUD +0,130 dB; PSNR geral +0,028 dB). Não são benchmarks de jogos.
 - A rede continua operando em luminância. HUD é priorizado por perda sintética/heurística de contorno, não por classificador semântico.
 
 TREINO OPCIONAL NO PC
@@ -34,7 +33,7 @@ TREINO OPCIONAL NO PC
 VALIDAÇÃO PENDENTE
 - Este ambiente não dispõe de MSVC, Windows SDK/FXC ou uma sessão DXGI real.
 - A compilação final precisa ser verificada no GitHub Actions Windows.
-- O treino com screenshots reais de jogos, FPS, frame pacing, tearing, qualidade visual, temporal e VRAM precisam ser medidos no PC/jogo de destino. O ambiente desta edição não conseguiu baixar as referências externas; o downloader incluído faz essa etapa no PC com internet.
+- O treino com screenshots reais de jogos, FPS, frame pacing, qualidade visual, temporal e VRAM precisam ser medidos no PC/jogo de destino. O ambiente desta edição não conseguiu baixar as referências externas; o downloader incluído faz essa etapa no PC com internet.
 - Não foram declarados ganhos de FPS ou qualidade que não tenham sido medidos.
 
 

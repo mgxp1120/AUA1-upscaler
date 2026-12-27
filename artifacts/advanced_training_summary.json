@@ -1,4 +1,26 @@
 {
+  "dataset": {
+    "image_count": 20,
+    "training_images": 16,
+    "validation_images": 4,
+    "source": "scikit-image bundled sample photographs/textures plus original synthetic HUD and reticle overlays",
+    "real_game_screenshots_downloaded": 0,
+    "split": "file-level 80/20 deterministic holdout"
+  },
+  "hud_training": {
+    "synthetic_reticle_probability": 0.92,
+    "reticle_styles": [
+      "segmented rings",
+      "open circles",
+      "crosshairs",
+      "center dots",
+      "corner brackets",
+      "axis marks"
+    ],
+    "leve_hud_patch_fraction": 0.35,
+    "alta_hud_patch_fraction": 0.2,
+    "note": "local patch network learns fine circles/lines; this is not semantic HUD/object recognition"
+  },
   "reports": [
     {
       "model": "leve",
@@ -12,35 +34,44 @@
         "skimage:rocket",
         "skimage:immunohistochemistry",
         "skimage:grass",
-        "skimage:page"
+        "skimage:brick",
+        "skimage:gravel",
+        "skimage:cell",
+        "skimage:retina",
+        "skimage:clock",
+        "skimage:horse",
+        "skimage:binary_blobs",
+        "skimage:checkerboard"
       ],
       "validation_images": [
         "skimage:moon",
-        "skimage:hubble_deep_field"
+        "skimage:hubble_deep_field",
+        "skimage:page",
+        "skimage:colorwheel"
       ],
-      "patch_count_train": 14400,
-      "patch_count_validation": 2048,
-      "steps": 700,
-      "batch_size": 128,
+      "patch_count_train": 24000,
+      "patch_count_validation": 4096,
+      "steps": 800,
+      "batch_size": 192,
       "seed": 20261227,
-      "hud_probability": 0.72,
+      "hud_probability": 0.82,
       "validation": {
-        "shipping_model_residual_psnr_db": 31.270016093865852,
-        "candidate_residual_psnr_db": 31.261492221662266,
-        "candidate_gain_db": -0.00852387220358608,
-        "shipping_model_weighted_mse": 0.002035794156345478,
-        "candidate_weighted_mse": 0.00199747831473356,
-        "shipping_model_hud_proxy_psnr_db": 14.340281231693213,
-        "candidate_hud_proxy_psnr_db": 14.448180810885852,
-        "hud_proxy_gain_db": 0.10789957919263848,
-        "bilinear_residual_psnr_db": 28.402634669823495,
-        "candidate_weighted_gain_db": 0.08251790236822387
+        "shipping_model_residual_psnr_db": 16.6713827691105,
+        "candidate_residual_psnr_db": 17.169201744665298,
+        "candidate_gain_db": 0.4978189755547966,
+        "shipping_model_weighted_mse": 0.04892997471260043,
+        "candidate_weighted_mse": 0.033513106027835145,
+        "candidate_weighted_gain_db": 1.6436031077011641,
+        "shipping_model_hud_proxy_psnr_db": 11.81822397804501,
+        "candidate_hud_proxy_psnr_db": 13.680739143124159,
+        "hud_proxy_gain_db": 1.8625151650791487,
+        "bilinear_residual_psnr_db": 16.02840403346541
       },
       "candidate_weights": "artifacts/weights_leve_candidate.hlsli",
       "production_weights_replaced": true,
+      "promotion_criteria": "unweighted residual PSNR regression <= 0.02 dB; weighted HUD/edge PSNR gain >= minimum_gain_db; HUD-proxy regression >= -0.25 dB",
       "dataset_note": "Starter mode uses scikit-image sample photographs plus synthetic HUD overlays; this is not a substitute for real, diverse gameplay captures.",
-      "production_backup": "artifacts/backups/weights_leve_original_from_upload.hlsli",
-      "promotion_criteria": "weighted gain >= 0.03 dB; global residual PSNR regression <= 0.02 dB; HUD proxy regression >= -0.25 dB"
+      "production_backup": "artifacts/backups/weights_leve_before_advanced.hlsli"
     },
     {
       "model": "alta",
@@ -54,29 +85,38 @@
         "skimage:rocket",
         "skimage:immunohistochemistry",
         "skimage:grass",
-        "skimage:page"
+        "skimage:brick",
+        "skimage:gravel",
+        "skimage:cell",
+        "skimage:retina",
+        "skimage:clock",
+        "skimage:horse",
+        "skimage:binary_blobs",
+        "skimage:checkerboard"
       ],
       "validation_images": [
         "skimage:moon",
-        "skimage:hubble_deep_field"
+        "skimage:hubble_deep_field",
+        "skimage:page",
+        "skimage:colorwheel"
       ],
-      "patch_count_train": 4050,
-      "patch_count_validation": 2048,
-      "steps": 120,
-      "batch_size": 32,
+      "patch_count_train": 28800,
+      "patch_count_validation": 4096,
+      "steps": 350,
+      "batch_size": 192,
       "seed": 20261227,
-      "hud_probability": 0.72,
+      "hud_probability": 0.82,
       "validation": {
-        "shipping_model_residual_psnr_db": 28.98706742879878,
-        "candidate_residual_psnr_db": 29.024341211043925,
-        "candidate_gain_db": 0.037273782245144105,
-        "shipping_model_weighted_mse": 0.0033523366701429555,
-        "candidate_weighted_mse": 0.0033026633271418383,
-        "candidate_weighted_gain_db": 0.06483323639187688,
-        "shipping_model_hud_proxy_psnr_db": 14.66759027665467,
-        "candidate_hud_proxy_psnr_db": 14.742358678912657,
-        "hud_proxy_gain_db": 0.07476840225798753,
-        "bilinear_residual_psnr_db": 27.7340263885501
+        "shipping_model_residual_psnr_db": 23.169897412889668,
+        "candidate_residual_psnr_db": 23.198349647696737,
+        "candidate_gain_db": 0.028452234807069487,
+        "shipping_model_weighted_mse": 0.014499666358876407,
+        "candidate_weighted_mse": 0.0141491010942308,
+        "candidate_weighted_gain_db": 0.10629159522383347,
+        "shipping_model_hud_proxy_psnr_db": 14.364742519066462,
+        "candidate_hud_proxy_psnr_db": 14.494916705522709,
+        "hud_proxy_gain_db": 0.13017418645624623,
+        "bilinear_residual_psnr_db": 21.903629582199184
       },
       "candidate_weights": "artifacts/weights_alta_candidate.hlsli",
       "production_weights_replaced": true,
@@ -85,6 +125,5 @@
       "production_backup": "artifacts/backups/weights_alta_before_advanced.hlsli"
     }
   ],
-  "validation_protocol": "File-level held-out split (moon and hubble_deep_field); no flips, rotations, brightness or contrast augmentation in validation; 1024 patches per validation image.",
-  "note": "Leve improves weighted HUD/edge and HUD-proxy metrics with a 0.009 dB general residual PSNR reduction (inside the 0.02 dB guardrail). Alta was retrained from the uploaded original weights with the exact [-1, 1] input normalization used in cs_h1, and improves general, weighted and HUD metrics. These are not game benchmarks; real screenshots and Windows GPU runtime validation are still required."
+  "note": "Weights are only promoted when each independent held-out validation run satisfies promotion criteria. Metrics are not game benchmarks."
 }

@@ -40,3 +40,13 @@ class OnlineLearningIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OverlayPacingTests(unittest.TestCase):
+    def test_overlay_does_not_impose_a_second_vsync_clock(self):
+        main = (ROOT / "src" / "main.cpp").read_text(encoding="utf-8")
+        self.assertIn("chain->Present(0, 0)", main)
+        self.assertNotIn("GetFrameLatencyWaitableObject", main)
+        self.assertNotIn("DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT", main)
+        self.assertNotIn("Present(syncToVBlank", main)
+        self.assertIn("⚠️ Recomendado: ativar o VSync dentro do jogo.", main)

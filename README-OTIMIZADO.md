@@ -2,21 +2,21 @@
 
 ## Sincronização e apresentação
 
-A captura agora é retirada da fila do Windows Graphics Capture primeiro. Quando o VSync do AUA1 está marcado, a espera no `GetFrameLatencyWaitableObject` ocorre depois que há um frame (ou atualização visual) pronto e antes de iniciar os comandos GPU daquele frame. Não há uma segunda espera imediatamente antes de `Present`. Isso evita bloquear a aquisição da captura atrás da fila de apresentação e segue a ordem recomendada para swap chains com frame-latency waitable object.
+O AUA1 não aplica VSync próprio ao overlay. A versão anterior esperava o `GetFrameLatencyWaitableObject` e apresentava com `Present(1)`, criando uma segunda cadência de sincronização independente da cadência do jogo. Essa espera foi removida. O overlay apresenta a captura mais recente com `Present(0, 0)` e deixa o compositor do Windows compor a janela transparente, sem solicitar tearing explícito nem impor outro intervalo vertical.
 
-No modo sem VSync, o aplicativo não aguarda o objeto de latência. O tearing só é habilitado quando `IDXGIFactory5::CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING)` confirma suporte, e a flag de apresentação só é passada com `SyncInterval == 0`.
+A interface mostra: **“⚠️ Recomendado: ativar o VSync dentro do jogo.”** Essa é uma recomendação, não uma configuração controlada pelo AUA1. A compatibilidade final ainda depende de como cada jogo apresenta seus frames e de o jogo estar em modo janela/janela sem bordas.
 
 A taxa nominal do monitor é obtida por `EnumDisplaySettingsW`. Os contadores exibem separadamente frames retirados da captura, frames processados e chamadas `Present` bem-sucedidas (submissões à swap chain, não scanout físico). Consultas `D3D11_QUERY_TIMESTAMP` com `D3D11_QUERY_TIMESTAMP_DISJOINT` medem, sem bloquear, cópia, movimento, inferência, composição e desenho do overlay. O estágio Captura mede a cópia de textura, não a espera WGC; o estágio Desenho termina antes de `Present`. Nenhum deles mede scanout ou latência ponta a ponta.
 
 ## Interface e preferências
 
-A interface Win32 mantém as dependências existentes e adiciona tema escuro/claro. As preferências de resolução, nitidez, IA, contador, Temporal, VSync e tema são persistidas em `%LOCALAPPDATA%\\AUA1\\settings.ini`.
+A interface Win32 mantém as dependências existentes e adiciona tema escuro/claro. As preferências de resolução, nitidez, IA, contador, Temporal e tema são persistidas em `%LOCALAPPDATA%\\AUA1\\settings.ini`.
 
 ## Treinamento
 
 `tools/train_advanced.py` faz fine-tuning das arquiteturas residuais Leve e Alta existentes, com degradações de imagem variáveis, augmentation, máscara de HUD sintético e validação separada por arquivo. `tools/fetch_reference_dataset.py` baixa referências abertas 1080p/1440p/alta resolução sob demanda e gera um manifesto de licença/atribuição.
 
-Os pesos atuais foram ajustados localmente com fotografias de demonstração e HUD sintético: Leve +0,083 dB ponderado / proxy HUD +0,108 dB (PSNR geral -0,009 dB); Alta +0,065 dB ponderado / proxy HUD +0,075 dB, em validação interna. Nenhum desses valores é benchmark de jogo real.
+Os pesos atuais foram ajustados localmente com 20 imagens de referência do `scikit-image` e HUD/miras sintéticos: Leve +1,644 dB ponderado / proxy HUD +1,863 dB / PSNR geral +0,498 dB; Alta +0,106 dB ponderado / proxy HUD +0,130 dB / PSNR geral +0,028 dB, em validações internas separadas. Nenhum desses valores é benchmark de jogo real.
 
 A implementação do treinador Alta também reproduz a normalização de entrada `[-1, 1]` presente no shader, coberta por teste automatizado.
 

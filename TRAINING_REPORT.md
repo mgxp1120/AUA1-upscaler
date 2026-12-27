@@ -1,38 +1,39 @@
-# AUA1 — relatório de ajuste dos pesos
+# AUA1 — relatório de treinamento focado em HUD e miras
 
-Data do ajuste: 27/12/2026. Ambiente de treino: CPU (`torch`), conjunto local de amostras do `scikit-image` e HUD genérico sintético. **Não foi um treino com screenshots reais de jogos**: o ambiente de execução não permitiu baixar os arquivos externos. Os pesos originais foram recuperados diretamente do ZIP enviado e guardados em `artifacts/backups/weights_*_original_from_upload.hlsli`. O projeto inclui `tools/fetch_reference_dataset.py` para buscar referências com licença aberta no PC do usuário.
+Data: 27/12/2026. Ambiente: CPU (`torch`), sem CUDA.
 
-## Resultados de validação interna
+## Conjunto usado
 
-| Modelo | Passos | Ganho PSNR residual global | Ganho proxy HUD | Ganho PSNR ponderado (HUD/arestas) | Pesos promovidos |
+O conjunto local foi ampliado para **20 imagens de referência** disponíveis no `scikit-image`: 16 cenas/texuras para treino e 4 para validação, separadas por arquivo. Além de fotografias e cenas já usadas anteriormente, entraram referências de tijolo, cascalho, células, retina, relógio, silhuetas binárias e padrões quadriculados. Elas aumentam a variedade de contornos, texturas e frequências espaciais, mas **não são screenshots reais de jogos**.
+
+O downloader de imagens abertas continua incluído para SuperTuxKart, FlightGear, OpenTTD e 0 A.D. A tentativa de baixá-las neste ambiente falhou por indisponibilidade de DNS/rede; portanto, nenhuma screenshot externa foi usada ou empacotada.
+
+## Mudanças no treino de HUD
+
+- Geração sintética de mira central com 6 famílias: anel segmentado, círculo aberto, cruz, ponto central, colchetes/cantos e marcas nos eixos.
+- Variação de raio, espessura, cor/contraste, abertura e pequeno deslocamento para não treinar apenas uma única mira fixa.
+- Máscara de supervisão marca os traços artificiais da mira e do HUD.
+- 35% dos patches de treino/validação do modelo Leve e 20% da Alta são amostrados diretamente de células com HUD; o restante continua uniforme para preservar detalhes de cenário.
+- Peso da perda foi aumentado moderadamente em pixels HUD e bordas finas.
+- O conjunto continua com degradações 2× (BOX, bilinear, bicúbica e Lanczos), blur leve, ruído/compressão ocasionais e augmentation.
+
+A rede continua sendo convolucional local de luminância, compartilhada espacialmente. Portanto, o treinamento melhora a preservação de traços circulares/finos, mas **não cria reconhecimento semântico de “mira”, texto, minimapa ou HUD**, nem sabe que o centro da tela tem significado especial fora do padrão visual local.
+
+## Resultados finais aceitos
+
+| Modelo | Treino | Ganho PSNR geral | Ganho proxy HUD | Ganho ponderado HUD/arestas | Pesos promovidos |
 |---|---:|---:|---:|---:|---|
-| Leve | 700 | -0,009 dB | +0,108 dB | +0,083 dB | Sim, regressão global abaixo do limite de 0,02 dB |
-| Alta | 120 | +0,037 dB | +0,075 dB | +0,065 dB | Sim |
+| Leve | 800 passos; 35% patches HUD | +0,498 dB | +1,863 dB | +1,644 dB | Sim |
+| Alta | 350 passos; LR 0,000006; 20% patches HUD | +0,028 dB | +0,130 dB | +0,106 dB | Sim |
 
-Os números medem apenas as amostras retidas do conjunto sintético/fotográfico deste ajuste. Não são um benchmark de jogos nem prova de equivalência a 1080p/1440p/4K nativo. A promoção usa um critério multiobjetivo: ganho ponderado de pelo menos 0,03 dB, PSNR geral sem queda superior a 0,02 dB e proxy HUD sem regressão maior que 0,25 dB. O Leve troca uma perda geral desprezível por ganho no objetivo ponderado e no proxy HUD.
+Os valores comparam o modelo anterior e o candidato nos mesmos patches retidos da respectiva execução. Como os parâmetros de amostragem diferem entre Leve e Alta, não compare os valores absolutos de PSNR dos dois modelos entre si.
 
-## O que mudou
+A primeira tentativa de ajuste mais agressiva da Alta regrediu na validação geral e foi descartada. A segunda tentativa, com taxa de aprendizado menor e menos amostragem focada, passou pelos critérios; os pesos finais da Alta foram promovidos. Backups pré-treino estão em `artifacts/backups/weights_leve_before_advanced.hlsli` e `artifacts/backups/weights_alta_before_advanced.hlsli`.
 
-- `src/weights.hlsli` e `src/weights_hq.hlsli`: fine-tuning dos pesos já existentes, sem mudar o formato ou a topologia consumida pelos shaders.
-- `tools/train_advanced.py`: treino Leve/Alta a partir de imagens HR, degradações 2× variáveis (BOX, bilinear, bicúbica e Lanczos), blur leve, ruído/compressão ocasionais, augmentations e HUD sintético supervisionado por máscara.
-- O caminho Alta foi corrigido para aplicar exatamente a normalização de luminância `[-1, 1]` que o shader `cs_h1` usa antes da primeira convolução; uma regressão automatizada verifica esse contrato.
-- Validação separada por arquivo/cena; o candidato só substitui os pesos do app com `--promote` se a validação superar os critérios configurados.
-- `src/shaders.hlsl`: composição mais conservadora contra overshoot, com heurística de contorno fino orientado para preservar texto e elementos de HUD. É uma heurística visual, **não** um detector semântico de HUD.
-- `tools/fetch_reference_dataset.py`: download opcional de referências abertas 1080p, 1440p e alta resolução, com manifesto, fonte e atribuição por imagem.
+## Impacto no desempenho do jogo
 
-## Limites técnicos importantes
+O treino ocorre offline no PC de desenvolvimento e não roda durante o jogo. As duas redes mantêm a mesma topologia, quantidade de canais, formatos HLSL e passes de inferência; não foi adicionado um classificador ou novo passe GPU para reconhecer miras. Assim, esta alteração de treino não aumenta intencionalmente o trabalho de inferência por frame. O custo real e eventual diferença de FPS ainda precisam ser medidos em Windows na GPU de destino.
 
-O AUA1 recebe os pixels da janela, não os buffers internos do motor do jogo. Portanto, normalmente não recebe vetores de movimento verdadeiros, jitter subpixel do TAA, profundidade, exposição ou histórico de renderização que uma integração nativa pode fornecer. O motion matching do AUA1 é estimado a partir dos frames capturados e pode falhar em cortes, partículas, HUD em movimento e mudanças bruscas.
+## Limites e validação necessária
 
-A arquitetura embarcada continua sendo uma rede residual pequena de luminância e escala 2×. O treino melhora seus pesos e a proteção de contornos, mas não transforma a rede em um transformer temporal, classificador de objetos ou modelo de reconstrução 4K. Para uma avaliação séria, é necessário um dataset maior (idealmente dezenas/centenas de cenas de múltiplos jogos), pares HR/LR alinhados e testes visuais/performance em Windows na GPU de destino.
-
-## Próximo treino recomendado
-
-```powershell
-python -m pip install numpy pillow scikit-image torch
-python tools/fetch_reference_dataset.py
-# Adicione mais capturas nativas de jogos em training_data/external.
-python tools/train_advanced.py --dataset training_data/external --model both --steps 2500 --samples-per-image 5000 --batch-size 128 --device auto --promote
-```
-
-`--device auto` usa CUDA quando PyTorch a encontra e, caso contrário, CPU. Comece com poucas iterações e compare os relatórios em `artifacts/`; para datasets maiores, aumente os passos gradualmente. O treino offline é opcional: compilar/usar o AUA1 não exige instalar PyTorch.
+Os ganhos acima são métricas internas sobre fotografias/texturas e overlays sintéticos; **não provam melhoria em todos os jogos** e não substituem screenshots reais pareadas de jogos. Para melhorar reconhecimento de elementos particulares, ainda serão necessários frames próprios alinhados em baixa/alta resolução, com permissão para uso, de vários gêneros e estilos de HUD. O modelo não é DLSS nem reconstrói conteúdo oculto com garantia.

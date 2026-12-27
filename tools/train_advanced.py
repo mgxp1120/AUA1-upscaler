@@ -225,8 +225,12 @@ def _rgb_from_array(array: np.ndarray) -> np.ndarray:
 def builtin_images() -> list[tuple[str, np.ndarray]]:
     """Small deterministic starter set bundled with scikit-image, not a game dataset."""
     from skimage import data
+    # A wider local texture/edge set complements photographic scenes. These are
+    # general image references, not captured gameplay frames.
     names = ["astronaut", "camera", "coffee", "chelsea", "coins", "rocket",
-             "moon", "hubble_deep_field", "immunohistochemistry", "grass", "page"]
+             "moon", "hubble_deep_field", "immunohistochemistry", "grass", "page",
+             "brick", "gravel", "cell", "retina", "colorwheel", "clock",
+             "horse", "binary_blobs", "checkerboard"]
     items: list[tuple[str, np.ndarray]] = []
     for name in names:
         fn = getattr(data, name, None)
@@ -266,7 +270,11 @@ def _font(size: int):
 
 
 def add_synthetic_hud(rgb: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
-    """Add generic status panels/text/map widgets with a precise training mask."""
+    """Add generic HUD plus a centered reticle/crosshair with a precise mask.
+
+    Reticles are original synthetic patterns, not copied from any game UI.
+    They deliberately vary in radius, gaps, thickness, contrast and shape.
+    """
     h, w = rgb.shape[:2]
     base = Image.fromarray(np.uint8(np.clip(rgb * 255.0, 0, 255)), "RGB").convert("RGBA")
     layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -341,6 +349,74 @@ def add_synthetic_hud(rgb: np.ndarray, rng: np.random.Generator) -> tuple[np.nda
             draw.ellipse((px, py, px+2*scale, py+2*scale), fill=(100, 220, 170, 240))
             md.ellipse((px, py, px+2*scale, py+2*scale), fill=255)
 
+    # Central aiming reticle. The patch model is spatially shared, so it learns
+    # to preserve local thin circles/lines rather than memorizing screen center.
+    if rng.random() < 0.92:
+        cx = w // 2 + int(rng.integers(-max(1, w//100), max(2, w//100 + 1)))
+        cy = h // 2 + int(rng.integers(-max(1, h//100), max(2, h//100 + 1)))
+        radius = max(3, int(min(w, h) * rng.uniform(0.010, 0.022)))
+        gap = max(2, int(radius * rng.uniform(0.32, 0.72)))
+        arm = max(3, int(radius * rng.uniform(0.65, 1.15)))
+        width_px = max(1, scale if rng.random() < 0.78 else 2 * scale)
+        color = [
+            (245, 248, 250, 235), (90, 245, 190, 235),
+            (255, 205, 90, 235), (245, 92, 105, 235),
+            (20, 24, 30, 220),
+        ][int(rng.integers(0, 5))]
+        style = int(rng.integers(0, 6))
+
+        def reticle_line(points):
+            draw.line(points, fill=color, width=width_px)
+            md.line(points, fill=255, width=width_px)
+
+        def reticle_ellipse(box, outline=True, fill=None):
+            draw.ellipse(box, outline=color if outline else None, fill=fill, width=width_px)
+            md.ellipse(box, outline=255 if outline else None, fill=255 if fill is not None else None, width=width_px)
+
+        if style == 0:  # four separated ring arcs + four short arms
+            for start in (8, 98, 188, 278):
+                draw.arc((cx-radius, cy-radius, cx+radius, cy+radius), start, start+62,
+                         fill=color, width=width_px)
+                md.arc((cx-radius, cy-radius, cx+radius, cy+radius), start, start+62,
+                       fill=255, width=width_px)
+            reticle_line((cx-gap-arm, cy, cx-gap, cy))
+            reticle_line((cx+gap, cy, cx+gap+arm, cy))
+            reticle_line((cx, cy-gap-arm, cx, cy-gap))
+            reticle_line((cx, cy+gap, cx, cy+gap+arm))
+        elif style == 1:  # classic open circle and cardinal ticks
+            reticle_ellipse((cx-radius, cy-radius, cx+radius, cy+radius))
+            reticle_line((cx-gap-arm, cy, cx-gap, cy))
+            reticle_line((cx+gap, cy, cx+gap+arm, cy))
+            reticle_line((cx, cy-gap-arm, cx, cy-gap))
+            reticle_line((cx, cy+gap, cx, cy+gap+arm))
+        elif style == 2:  # central dot with four disconnected brackets
+            dot = max(1, width_px)
+            reticle_ellipse((cx-dot, cy-dot, cx+dot, cy+dot), outline=False, fill=color)
+            q = radius + max(2, scale)
+            b = max(3, radius // 2)
+            for sx, sy in ((-1,-1), (1,-1), (-1,1), (1,1)):
+                reticle_line((cx+sx*q, cy+sy*q, cx+sx*(q-b), cy+sy*q))
+                reticle_line((cx+sx*q, cy+sy*q, cx+sx*q, cy+sy*(q-b)))
+        elif style == 3:  # thin cross + small ring
+            reticle_ellipse((cx-radius//2, cy-radius//2, cx+radius//2, cy+radius//2))
+            reticle_line((cx-radius-arm, cy, cx-gap, cy))
+            reticle_line((cx+gap, cy, cx+radius+arm, cy))
+            reticle_line((cx, cy-radius-arm, cx, cy-gap))
+            reticle_line((cx, cy+gap, cx, cy+radius+arm))
+        elif style == 4:  # four corner ticks and center dot
+            q = radius
+            b = max(2, radius // 2)
+            for sx, sy in ((-1,-1), (1,-1), (-1,1), (1,1)):
+                reticle_line((cx+sx*q, cy+sy*q, cx+sx*(q-b), cy+sy*q))
+                reticle_line((cx+sx*q, cy+sy*q, cx+sx*q, cy+sy*(q-b)))
+            reticle_ellipse((cx-1, cy-1, cx+1, cy+1), outline=False, fill=color)
+        else:  # very small ring with horizontal/vertical axis marks
+            reticle_ellipse((cx-radius, cy-radius, cx+radius, cy+radius))
+            reticle_line((cx-radius-arm, cy, cx-radius-2*scale, cy))
+            reticle_line((cx+radius+2*scale, cy, cx+radius+arm, cy))
+            reticle_line((cx, cy-radius-arm, cx, cy-radius-2*scale))
+            reticle_line((cx, cy+radius+2*scale, cx, cy+radius+arm))
+
     merged = Image.alpha_composite(base, layer).convert("RGB")
     return np.asarray(merged, dtype=np.float32) / 255.0, np.asarray(mask, dtype=np.float32) / 255.0
 
@@ -392,7 +468,8 @@ def _luma(rgb: np.ndarray) -> np.ndarray:
 
 
 def sample_patches(hr: np.ndarray, lr: np.ndarray, hud_mask: np.ndarray,
-                   count: int, rng: np.random.Generator, patch_size: int):
+                   count: int, rng: np.random.Generator, patch_size: int,
+                   hud_patch_fraction: float = 0.35):
     height = min(hr.shape[0], lr.shape[0] * 2)
     width = min(hr.shape[1], lr.shape[1] * 2)
     height -= height % 2; width -= width % 2
@@ -402,8 +479,25 @@ def sample_patches(hr: np.ndarray, lr: np.ndarray, hud_mask: np.ndarray,
     radius = patch_size // 2
     if lr.shape[0] <= 2*radius+1 or lr.shape[1] <= 2*radius+1:
         raise ValueError("Imagem pequena demais para o campo receptivo selecionado.")
-    y = rng.integers(radius, lr.shape[0]-radius, count)
-    x = rng.integers(radius, lr.shape[1]-radius, count)
+    # Uniform-only sampling almost never lands on a tiny center reticle.
+    # Reserve a modest fraction for HUD-covered LR cells, then keep the rest
+    # uniform so scenery/detail quality does not get sacrificed.
+    hud_lr = hud_mask.reshape(lr.shape[0], 2, lr.shape[1], 2).max(axis=(1, 3)) > 0
+    hud_y, hud_x = np.nonzero(hud_lr)
+    focused_count = min(count, int(round(count * np.clip(hud_patch_fraction, 0.0, 0.8))))
+    if len(hud_x) and focused_count:
+        chosen = rng.integers(0, len(hud_x), focused_count)
+        fy = np.clip(hud_y[chosen], radius, lr.shape[0] - radius - 1)
+        fx = np.clip(hud_x[chosen], radius, lr.shape[1] - radius - 1)
+    else:
+        focused_count = 0
+        fy = np.empty(0, dtype=np.int64)
+        fx = np.empty(0, dtype=np.int64)
+    random_count = count - focused_count
+    y = np.concatenate([fy, rng.integers(radius, lr.shape[0]-radius, random_count)])
+    x = np.concatenate([fx, rng.integers(radius, lr.shape[1]-radius, random_count)])
+    order = rng.permutation(count)
+    y, x = y[order], x[order]
     windows = np.lib.stride_tricks.sliding_window_view(lr, (patch_size, patch_size))
     features = windows[y-radius, x-radius].copy()
     padded = np.pad(lr, 1, mode="edge")
@@ -426,13 +520,13 @@ def sample_patches(hr: np.ndarray, lr: np.ndarray, hud_mask: np.ndarray,
     target = np.stack(targets, axis=1).astype(np.float32)
     hud = np.stack(masks, axis=1).astype(np.float32)
     edge = np.stack(edge_weights, axis=1).astype(np.float32)
-    weights = (1.0 + 5.0*hud + .35*edge).astype(np.float32)
+    weights = (1.0 + 7.0*hud + .45*edge).astype(np.float32)
     return features[:, None, :, :].astype(np.float32), target, weights
 
 
 def create_samples(images: list[tuple[str, np.ndarray]], indices: list[int], model_name: str,
                    samples_per_image: int, rng: np.random.Generator, augment: bool,
-                   hud_probability: float):
+                   hud_probability: float, hud_patch_fraction: float = 0.35):
     patch_size = 5 if model_name == "leve" else 7
     xs, ts, ws = [], [], []
     names = []
@@ -443,7 +537,7 @@ def create_samples(images: list[tuple[str, np.ndarray]], indices: list[int], mod
         for _ in range(variants):
             rgb, mask = augment_hr(source, rng, hud_probability, apply_augmentation=augment)
             hr, lr, mask = make_degraded_pair(rgb, mask, rng)
-            x, t, w = sample_patches(hr, lr, mask, each, rng, patch_size)
+            x, t, w = sample_patches(hr, lr, mask, each, rng, patch_size, hud_patch_fraction)
             xs.append(x); ts.append(t); ws.append(w)
         names.append(name)
     return np.concatenate(xs), np.concatenate(ts), np.concatenate(ws), names
@@ -499,9 +593,11 @@ def train_one(model_name: str, args, images, train_indices, val_indices, device)
     train_rng = np.random.default_rng(args.seed + (17 if model_name == "leve" else 31))
     val_rng = np.random.default_rng(args.seed + (101 if model_name == "leve" else 211))
     x_train, y_train, w_train, train_names = create_samples(
-        images, train_indices, model_name, args.samples_per_image, train_rng, True, args.hud_probability)
+        images, train_indices, model_name, args.samples_per_image, train_rng, True, args.hud_probability,
+        args.hud_patch_fraction)
     x_val, y_val, w_val, val_names = create_samples(
-        images, val_indices, model_name, max(1024, args.samples_per_image//2), val_rng, False, args.hud_probability)
+        images, val_indices, model_name, max(1024, args.samples_per_image//2), val_rng, False,
+        args.hud_probability, args.hud_patch_fraction)
 
     before = _mse(model, x_val, y_val, device)
     before_weighted, before_hud = _weighted_mse(model, x_val, y_val, w_val, device)
@@ -599,7 +695,10 @@ def main():
     parser.add_argument("--samples-per-image", type=int, default=2500)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--learning-rate", type=float, default=0.00012)
-    parser.add_argument("--hud-probability", type=float, default=0.72)
+    parser.add_argument("--hud-probability", type=float, default=0.82,
+                        help="Probabilidade de HUD sintético por variação de treino/validação.")
+    parser.add_argument("--hud-patch-fraction", type=float, default=0.35,
+                        help="Fração dos patches amostrados em regiões HUD; limite 0.8 para preservar cenas.")
     parser.add_argument("--minimum-gain-db", type=float, default=0.03,
                         help="Ganho mínimo de PSNR ponderado (HUD/arestas); regressão global máxima é limitada a 0,02 dB.")
     parser.add_argument("--seed", type=int, default=20261227)
@@ -610,6 +709,8 @@ def main():
         parser.error("steps, samples-per-image e batch-size devem ser positivos.")
     if not (0 <= args.hud_probability <= 1):
         parser.error("hud-probability deve estar entre 0 e 1.")
+    if not (0 <= args.hud_patch_fraction <= 0.8):
+        parser.error("hud-patch-fraction deve estar entre 0 e 0.8.")
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA solicitada, mas indisponível nesta máquina.")
     device = torch.device("cuda" if args.device == "cuda" or (args.device == "auto" and torch.cuda.is_available()) else "cpu")
@@ -632,7 +733,8 @@ def main():
         parser.error("Não há imagens suficientes para o conjunto de treino.")
     print(f"Dataset: {len(images)} imagens | treino {len(train_indices)} | validação {len(val_indices)} | device {device}")
     print("Degradações: BOX/BILINEAR/BICUBIC/LANCZOS, blur leve, compressão JPEG ocasional e ruído controlado.")
-    print("HUD: painéis/texto/mapa sintéticos com máscara supervisionada e peso de perda elevado.")
+    print("HUD: painéis/texto/minimapa + miras centrais variadas (círculos, gaps, cruz e pontos), com máscara supervisionada.")
+    print(f"Amostragem focada em HUD: {args.hud_patch_fraction:.0%} dos patches; restante uniforme para preservar cenas.")
 
     models = ["leve", "alta"] if args.model == "both" else [args.model]
     reports = [train_one(name, args, images, train_indices, val_indices, device) for name in models]

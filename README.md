@@ -10,8 +10,8 @@ Quando IA e Temporal estão desligados, o aplicativo usa o caminho direto de pix
 
 ## Alterações desta revisão
 
-- A captura é obtida primeiro; depois, quando o VSync do AUA1 está ligado, o aplicativo aguarda o objeto de latência da swap chain antes de iniciar a cópia, os passes compute e o desenho daquele frame. Não há uma segunda espera antes de `Present`.
-- O modo VSync desligado não espera pelo objeto de latência. Quando o driver/Windows informa suporte, o aplicativo cria a swap chain com `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` e usa `DXGI_PRESENT_ALLOW_TEARING` somente com intervalo de sincronização zero.
+- O AUA1 não possui VSync próprio: removeu-se a espera pela latência da swap chain e o `Present(1)` do overlay. O overlay usa `Present(0, 0)` e entrega a captura mais recente ao compositor do Windows, evitando impor uma segunda cadência independente da do jogo.
+- A interface mostra o aviso **“⚠️ Recomendado: ativar o VSync dentro do jogo.”** O AUA1 não altera a configuração de VSync do jogo; o ajuste deve ser feito nas opções gráficas do próprio jogo.
 - A frequência nominal do monitor é consultada pelo Windows e exibida no painel.
 - O contador separa frames retirados da fila de captura, frames processados e chamadas `Present` concluídas. Esta última taxa é de submissões bem-sucedidas à swap chain, não uma leitura de scanout físico do monitor. Consultas timestamp assíncronas mostram o custo GPU de cópia, movimento, inferência, composição e desenho do overlay sem bloquear o caminho normal. A etapa de desenho termina antes de `Present`: não representa o tempo de scanout nem o atraso total de exibição.
 - A interface ganhou tema escuro/claro e salva as principais preferências em `%LOCALAPPDATA%\\AUA1\\settings.ini`.
@@ -37,7 +37,7 @@ Também é possível enviar o repositório ao GitHub e baixar o artefato `AUA1` 
 2. Abra `AUA1.exe`, selecione a janela e clique em **Iniciar**.
 3. `Ctrl+Alt+A` alterna o modo de IA. `Ctrl+Alt+S` encerra a captura.
 4. Para testar o aprendizado, marque **Machine Learning online (beta)** antes de iniciar. Use IA Leve ou Alta para que os controles aprendidos afetem a reconstrução; o controle temporal só tem efeito quando Temporal também está ativado.
-5. O VSync do AUA1 controla somente a apresentação do overlay. Ele não altera o VSync do jogo.
+5. Para a cadência mais consistente, ative o VSync nas opções do próprio jogo quando isso funcionar bem com seu monitor. O AUA1 não aplica uma segunda sincronização no overlay.
 
 O modo Temporal é opcional e consome GPU adicional. Em GPUs modestas, compare com ele desligado antes de ativá-lo.
 
@@ -53,7 +53,7 @@ O custo adicional é uma amostragem 32×32 a cada 120 frames e uma pequena threa
 
 ## Treinamento avançado e referências de jogos
 
-O treinador `tools/train_advanced.py` ajusta **Leve e Alta** preservando exatamente os formatos de pesos que os shaders já consomem. Ele parte dos pesos embarcados e treina com pares HR/LR em escala 2×. As degradações são variadas (BOX, bilinear, bicúbica e Lanczos, blur leve, compressão JPEG ocasional e ruído controlado), com flips/rotações/brilho/contraste e painéis/textos/mapas HUD sintéticos supervisionados por máscara. As perdas dão maior importância aos traços HUD sintéticos e a regiões de alta frequência.
+O treinador `tools/train_advanced.py` ajusta **Leve e Alta** preservando exatamente os formatos de pesos que os shaders já consomem. Ele parte dos pesos embarcados e treina com pares HR/LR em escala 2×. As degradações são variadas (BOX, bilinear, bicúbica e Lanczos, blur leve, compressão JPEG ocasional e ruído controlado), com flips/rotações/brilho/contraste e painéis/textos/minimapas HUD sintéticos supervisionados por máscara. Foram adicionadas miras sintéticas centrais variadas — círculos completos e interrompidos, cruzes, pontos e marcas de mira — e amostragem direcionada para que esses detalhes pequenos apareçam com frequência suficiente nos patches de treino. O restante dos patches continua uniforme para evitar abandonar terreno e cenário.
 
 O pacote inclui um downloader opcional de referências com licença aberta, em `tools/fetch_reference_dataset.py`. Ele busca screenshots no Wikimedia Commons de SuperTuxKart, FlightGear, OpenTTD e 0 A.D., em resoluções 1080p, 1440p e alta resolução. As imagens não são redistribuídas dentro do ZIP: são baixadas na máquina do usuário e registradas em `training_data/external/dataset_manifest.json`. Veja `training_data/SOURCES.md` para páginas de origem, criadores e licenças.
 
@@ -67,7 +67,7 @@ python tools/fetch_reference_dataset.py
 Adicione capturas suas de outras cenas/jogos em `training_data/external` para diversificar o conjunto. Para treinar os dois modelos:
 
 ```powershell
-python tools/train_advanced.py --dataset training_data/external --model both --steps 2500 --samples-per-image 5000 --batch-size 128 --device auto --promote
+python tools/train_advanced.py --dataset training_data/external --include-builtin --model both --steps 2500 --samples-per-image 5000 --batch-size 128 --hud-probability 0.82 --hud-patch-fraction 0.35 --device auto --promote
 ```
 
 `--device auto` usa CUDA quando o PyTorch encontra suporte; caso contrário, usa CPU. O treinador separa treino/validação por arquivo/cena, gera pesos candidatos e só substitui os pesos de produção com `--promote` quando o PSNR ponderado de HUD/arestas melhora pelo menos 0,03 dB, a regressão do PSNR geral não passa de 0,02 dB e o proxy de HUD não regride mais de 0,25 dB. Para datasets pequenos, não interprete o PSNR como garantia para todos os jogos.
@@ -76,7 +76,7 @@ python tools/train_advanced.py --dataset training_data/external --model both --s
 
 ### Ajuste já aplicado neste pacote
 
-O ajuste local foi feito em CPU usando amostras fotográficas de `scikit-image` e HUD sintético (não houve download de screenshots reais de jogos neste ambiente). A validação interna atualizada registrou +0,083 dB de ganho ponderado e +0,108 dB no proxy de HUD para Leve (com variação geral de -0,009 dB), e +0,065 dB ponderado / +0,075 dB HUD para Alta. Os pesos foram promovidos após esses resultados. Esses números **não são benchmarks de jogos** nem comprovam qualidade nativa em 1080p/1440p/4K. Consulte `TRAINING_REPORT.md` para detalhes e limites.
+O ajuste local foi feito em CPU usando 20 imagens fotográficas/texturais de `scikit-image` e HUD/miras sintéticos (não houve download de screenshots reais de jogos neste ambiente). A validação interna final registrou para Leve +1,644 dB ponderado, +1,863 dB no proxy de HUD e +0,498 dB geral; para Alta, +0,106 dB ponderado, +0,130 dB HUD e +0,028 dB geral. Os pesos foram promovidos após passarem pelos critérios internos. Esses números **não são benchmarks de jogos** nem comprovam qualidade nativa em 1080p/1440p/4K. Consulte `TRAINING_REPORT.md` para detalhes e limites.
 
 ### Princípios inspirados em super-resolução temporal
 
@@ -84,7 +84,7 @@ O fluxo de treino usa referências HR, degradações variadas e validação sepa
 
 ## Limitações conhecidas
 
-- A rede embarcada reconstrói resíduos de luminância; ela não é uma rede de segmentação ou classificação de HUD/personagens/cenários.
+- A rede embarcada reconstrói resíduos de luminância; mira e HUD recebem maior atenção no treinamento por padrões locais sintéticos, mas ela não é uma rede de segmentação ou classificação semântica de HUD/personagens/cenários.
 - Não há vetores de movimento fornecidos pelos jogos. A estimativa temporal é aproximada e pode falhar em cortes, movimentos rápidos e mudanças fortes de iluminação.
 - O dataset baixado não é embutido no repositório por questões de licença/tamanho. O ajuste aplicado neste pacote usou imagens fotográficas de demonstração e HUD sintético; a validação em screenshots de jogos reais ainda é necessária.
 - O FPS e a fluidez reais precisam ser medidos no Windows, no jogo e na GPU de destino. A taxa `Present` conta chamadas bem-sucedidas à swap chain. As consultas timestamp medem tempo de execução GPU por etapa (a etapa Captura mede a cópia de textura, não a espera WGC; Desenho termina antes de `Present`), mas o painel não calcula latência total de ponta a ponta nem tempo físico de scanout. Não foram inventados benchmarks.

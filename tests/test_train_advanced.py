@@ -50,6 +50,22 @@ else:
                 actual = model(sample)
             np.testing.assert_allclose(actual.cpu().numpy(), expected.cpu().numpy(), rtol=1e-6, atol=1e-7)
 
+        def test_center_reticle_is_included_in_hud_supervision(self):
+            rng = np.random.default_rng(17)
+            image = np.full((180, 240, 3), 0.35, dtype=np.float32)
+            with_hud, mask = trainer.add_synthetic_hud(image, rng)
+            self.assertEqual(with_hud.shape, image.shape)
+            # The reticle is centered (with only a tiny random offset); this
+            # window isolates the central aim marker from corner HUD panels.
+            self.assertGreater(float(mask[55:125, 85:155].sum()), 0.0)
+
+        def test_builtin_reference_set_is_expanded(self):
+            names = {name for name, _ in trainer.builtin_images()}
+            self.assertIn("skimage:brick", names)
+            self.assertIn("skimage:retina", names)
+            self.assertIn("skimage:checkerboard", names)
+            self.assertGreaterEqual(len(names), 15)
+
         def test_hud_mask_and_patch_shapes(self):
             rng = np.random.default_rng(42)
             image = rng.random((160, 192, 3), dtype=np.float32)
