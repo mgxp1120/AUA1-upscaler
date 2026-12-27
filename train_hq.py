@@ -1,6 +1,11 @@
 # Rede "Alta": 3 camadas 3x3 de 16 canais + 1x1 (~4900 pesos). Gera src/weights_hq.hlsli
+import os
+from pathlib import Path
+
 import numpy as np
 from skimage import data, draw
+from PIL import Image
+
 rng = np.random.default_rng(2)
 gray = lambda a: ((a[..., :3] / 255) @ [.299, .587, .114]) if a.ndim == 3 else a / 255
 
@@ -34,6 +39,30 @@ def samples(img, n, soft=False):  # soft=True: LR borrado (opcional)
 names = "astronaut chelsea coffee camera coins page text moon rocket".split()
 parts = [samples(gray(getattr(data, n)()), 25000, s) for n in names for s in (False, False, False)]
 parts += [samples(synthetic(), 80000, s) for s in (False, False)]
+
+# Optional, user-provided high-resolution game screenshots. Add PNG/JPG images
+# to training_data/hr (or set AUA1_TRAINING_DATA to another folder). They are
+# treated as HR targets and synthetically downsampled by the same pipeline.
+data_dir = Path(os.environ.get("AUA1_TRAINING_DATA", "training_data/hr"))
+custom_count = 0
+if data_dir.exists():
+    for path in sorted(data_dir.rglob("*")):
+        if path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".bmp", ".webp"}:
+            continue
+        try:
+            image = np.asarray(Image.open(path).convert("RGB"), dtype=np.uint8)
+            if min(image.shape[:2]) < 64:
+                print(f"Ignorando imagem pequena: {path}")
+                continue
+            # Both clean and mildly softened LR inputs improve robustness to
+            # different game AA/upscaling pipelines without changing the model.
+            parts.append(samples(gray(image), 25000, False))
+            parts.append(samples(gray(image), 25000, True))
+            custom_count += 1
+            print(f"Dataset adicional: {path}")
+        except Exception as exc:
+            print(f"Falha ao carregar {path}: {exc}")
+print(f"Imagens de jogo adicionais carregadas: {custom_count}")
 X, T = (np.concatenate(v) for v in zip(*parts))
 
 def patches(x):  # janelas 3x3, sem borda

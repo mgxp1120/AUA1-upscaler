@@ -1,7 +1,12 @@
 // AUA1: capture -> edge-aware neural residual -> optional temporal blend -> final upscale
 #include "weights.hlsli"
 #include "weights_hq.hlsli"
-cbuffer C : register(b0) { uint2 src; uint2 outSize; float sharp; uint flags; float2 off; };
+// Keep in sync with the 48-byte CB structure in main.cpp.
+cbuffer C : register(b0) {
+    uint2 src; uint2 outSize;
+    float sharp; float aiStrength; uint flags; float pad0;
+    float2 off; float2 pad1;
+};
 Texture2D<float4> Cur : register(t0);
 Texture2D<float4> Prev : register(t1);
 Texture2D<float4> F0 : register(t2);
@@ -84,28 +89,52 @@ float sad(int2 o, int2 v) {
     float3 c = Cur.SampleLevel(Lin, uv, 0).rgb;
     int2 p = inSrc(int2(uv * src));
     float y0 = Y(Cur, p);
-    float edge = 0;
     float3 n = Cur[inSrc(p + int2(0, -1))].rgb;
     float3 s = Cur[inSrc(p + int2(0,  1))].rgb;
     float3 w = Cur[inSrc(p + int2(-1, 0))].rgb;
     float3 e = Cur[inSrc(p + int2( 1, 0))].rgb;
-    edge = max(max(abs(dot(n, float3(.299,.587,.114)) - y0), abs(dot(s, float3(.299,.587,.114)) - y0)),
-               max(abs(dot(w, float3(.299,.587,.114)) - y0), abs(dot(e, float3(.299,.587,.114)) - y0)));
+    float yn = dot(n, float3(.299,.587,.114));
+    float ys = dot(s, float3(.299,.587,.114));
+    float yw = dot(w, float3(.299,.587,.114));
+    float ye = dot(e, float3(.299,.587,.114));
+    float gx = abs(ye - yw), gy = abs(ys - yn);
+    float edge = max(gx, gy);
+    float localActivity = .25 * (abs(yn - y0) + abs(ys - y0) + abs(yw - y0) + abs(ye - y0));
     float edgeGuard = 1 - smoothstep(.06, .22, edge);
+
+    // Content-adaptive reconstruction confidence. Flat regions receive less
+    // learned residual, while textured regions can use more of the network output.
+    float textureConfidence = smoothstep(.012, .10, localActivity);
+    float edgeOrientation = abs(gx - gy) / (gx + gy + .01);
+    float thinStructure = smoothstep(.055, .17, edge) * (0.35 + 0.65 * edgeOrientation);
+    float chroma = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+    float colorGuard = smoothstep(.10, .32, chroma);
+    float uiProtection = (flags & 8)
+        ? saturate(thinStructure * (1 - .35 * smoothstep(.14, .30, localActivity)))
+        : 0;
 
     if (flags & 1) {
         float residual = Res.SampleLevel(Lin, uv, 0);
-        float neuralWeight = lerp(.30, 1.0, edgeGuard);
+        // Avoid inventing luminance detail over thin glyphs/crosshairs and
+        // reduce grayscale residual injection into strongly saturated pixels.
+        float neuralWeight = aiStrength * lerp(.55, 1.0, textureConfidence);
+        neuralWeight *= (1 - .90 * uiProtection) * (1 - .18 * colorGuard);
         c = saturate(c + residual * neuralWeight);
     }
     if (flags & 2) {
-        float2 huv = uv + Mv[p / 8] / float2(src);
+        int2 motion = int2(Mv[p / 8]);
+        float2 huv = uv + motion / float2(src);
         if (all(huv >= 0) && all(huv <= 1)) {
             float3 lo = min(c, min(min(n, s), min(w, e)));
             float3 hi = max(c, max(max(n, s), max(w, e)));
             float3 h = Hist.SampleLevel(Lin, huv, 0).rgb;
             float3 clipped = clamp(h, lo, hi);
-            float temporalWeight = .6 * edgeGuard * saturate(1 - 6 * length(h - c));
+            // A motion-compensated pixel that agrees with the previous capture
+            // is stable. This is especially useful for stationary HUD/text edges.
+            float previousY = Y(Prev, inSrc(p + motion));
+            float stability = saturate(1 - 8 * abs(y0 - previousY));
+            float edgeHistory = lerp(edgeGuard, 1.0, stability * uiProtection);
+            float temporalWeight = .6 * edgeHistory * saturate(1 - 6 * length(h - c));
             c = lerp(c, clipped, temporalWeight);
         }
     }

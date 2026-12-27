@@ -1,21 +1,29 @@
-# AUA1 — otimizações do pipeline
+# AUA1 — evolução da inferência adaptativa
 
-Este pacote foi pensado para ser aplicado sobre o repositório existente, sem modificar `.github`, a configuração do Actions ou os pesos treinados.
+Este pacote atualiza o código-fonte do AUA1 sem alterar os pesos da rede nem a configuração existente do GitHub Actions.
 
-## O que muda
+## Alterações
 
-O principal ajuste é eliminar a composição compute em resolução de saída quando a IA e o modo Temporal estão desligados. Nessa condição, o aplicativo passa a apresentar o frame capturado diretamente pelo pixel shader, com amostragem linear e nitidez opcional. Os recursos de rede neural, movimento e histórico passam a ser criados somente quando necessários.
-
-O modo Temporal fica desativado por padrão. Quando ativado, o estimador de movimento usa uma busca coarse-to-fine mais leve; a composição usa uma vizinhança menor e reduz o peso temporal em bordas de alto contraste. O resíduo neural também é limitado em bordas fortes para reduzir artefatos em caracteres e HUD.
+- Mantém o caminho direto pelo pixel shader quando IA e Temporal estão desligados, evitando o dispatch de composição em resolução de saída.
+- Mantém alocação sob demanda dos buffers de IA, movimento e histórico.
+- Adiciona controle em tempo real de intensidade neural (65%, 85%, 100%).
+- Adiciona proteção HUD/texto, ligada por padrão, baseada em contraste local, orientação de borda, atividade e saturação. É uma heurística leve, não um detector semântico.
+- Modula o resíduo neural por atividade de textura e reduz sua influência em traços finos e pixels muito saturados.
+- Com Temporal ativo, compara luminância atual e anterior após compensação de movimento por bloco 8×8; usa essa estabilidade para decidir quanto histórico pode ser reutilizado.
+- Mantém o sampler linear/clamp explícito e os limites dos shaders compute.
+- Expande o constant buffer para transportar intensidade neural e flags de composição, alinhado em 48 bytes.
+- Permite retreinar o modelo Alta com capturas próprias em `training_data/hr` (opt-in; os pesos incluídos não foram modificados).
 
 ## Instalação
 
-Extraia o arquivo ZIP na raiz do repositório e substitua apenas `src/main.cpp` e `src/shaders.hlsl`. Não substitua `.github`, `CMakeLists.txt` nem os arquivos `src/weights*.hlsli`. Envie os dois arquivos ao GitHub; o workflow existente deve compilar e publicar o artefato `AUA1` em Actions.
+Este é um pacote completo do repositório, exceto a pasta `.github`. Extraia na raiz do clone existente e aceite substituir os arquivos correspondentes. Preserve o `.github/workflows/build.yml` já presente no repositório.
 
-## O que não foi feito
+## Limites técnicos
 
-Os pesos não foram retreinados. Sem um dataset de jogos e comparação objetiva em imagens-alvo, alterar pesos seria especulativo e poderia reduzir a qualidade já validada pelo usuário. O pacote altera a inferência e o pipeline, não a aprendizagem da rede. Também não foi incluído AA adicional na saída, pois FXAA pode borrar fontes e HUDs. O anti-aliasing do próprio jogo é a alternativa mais segura.
+Não foi adicionado classificador semântico treinado para reconhecer cada HUD/mira/texto/terreno/vegetação. A proteção atual usa características espaciais e estabilidade temporal baratas, apropriadas para preservar detalhes finos, mas não identifica a semântica de um objeto. Também não há motion vectors do motor do jogo.
 
-## Validação pendente
+Os pesos foram preservados porque o ZIP original não contém capturas de jogos nem validação objetiva que sustente um retreino melhor. O novo caminho de treinamento aceita capturas HR próprias para um retreino posterior e controlado.
 
-A validação final de compilação deve ocorrer no runner Windows do GitHub Actions. O ambiente de edição não dispõe de MSVC, Windows SDK ou FXC; por isso, não há alegação de build aprovado nem de benchmark de FPS. O ganho deve ser medido no mesmo jogo, cena e preset, comparando IA desligada/Temporal desligado antes e depois.
+## Validação
+
+Os scripts Python podem ser verificados localmente; o build nativo depende de MSVC, Windows SDK e FXC no Windows. O runner GitHub Actions do repositório compilou a versão recebida, mas as alterações deste pacote ainda precisam passar pelo workflow Windows. Não foram executados benchmarks de FPS ou comparações visuais num PC de jogo neste ambiente.

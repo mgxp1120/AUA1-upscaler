@@ -35,11 +35,19 @@ namespace wdx = winrt::Windows::Graphics::DirectX;
 constexpr auto FMT = wdx::DirectXPixelFormat::B8G8R8A8UIntNormalized;
 
 struct Tex { com_ptr<ID3D11Texture2D> t; com_ptr<ID3D11ShaderResourceView> s; com_ptr<ID3D11UnorderedAccessView> u; };
-struct CB { UINT src[2], dst[2]; float sharp; UINT flags; float off[2]; };
+// Mirrors the 3-register HLSL cbuffer layout (48 bytes, 16-byte aligned).
+struct CB {
+    UINT src[2], dst[2];
+    float sharp, aiStrength;
+    UINT flags;
+    float pad0;
+    float off[2], pad1[2];
+};
+static_assert(sizeof(CB) == 48, "CB must match the 3-register HLSL constant buffer");
 
 HWND ui, list, sharpBox, aiBox, tmpBox, startBtn, status, game, overlay;
 std::vector<HWND> windows;
-HWND resBox, fpsBox, vsBox;
+HWND resBox, fpsBox, vsBox, aiStrengthBox, hudProtectBox;
 com_ptr<ID3D11ComputeShader> h1, h2, h3;
 RECT orig;
 bool resized, dirty;
@@ -309,10 +317,16 @@ void process(cap::Direct3D11CaptureFrame const& frame) {
     const bool needComposite = ai > 0 || temporalEnabled;
     ensureTargets(ai, useHistory, needComposite);
 
+    constexpr float strengths[]{0.65f, 0.85f, 1.0f};
+    const int strengthIndex = std::clamp(sel(aiStrengthBox), 0, 2);
+    const float aiStrength = strengths[strengthIndex];
+    const bool protectHud = IsDlgButtonChecked(ui, 6) == BST_CHECKED;
+    const UINT shaderFlags = UINT(ai > 0) | (useHistory ? 2u : 0u) |
+        (!needComposite ? 4u : 0u) | (protectHud ? 8u : 0u);
     CB cb{{UINT(W), UINT(H)}, {UINT(DW), UINT(DH)},
         float(SendMessageW(sharpBox, CB_GETCURSEL, 0, 0)) / 4.f,
-        UINT(ai > 0) | (useHistory ? 2u : 0u) | (!needComposite ? 4u : 0u),
-        {float(VX), float(VY)}};
+        aiStrength, shaderFlags, 0.f,
+        {float(VX), float(VY)}, {0.f, 0.f}};
     ctx->UpdateSubresource(cbuf.get(), 0, nullptr, &cb, 0, 0);
     ID3D11Buffer* b = cbuf.get();
     ctx->CSSetConstantBuffers(0, 1, &b);
@@ -334,7 +348,8 @@ void process(cap::Direct3D11CaptureFrame const& frame) {
     // The final pixel shader samples the captured image directly at display size.
     if (needComposite) {
         hi ^= 1;
-        run(temporal.get(), {cur.s.get(), nullptr, nullptr, nullptr, res.s.get(), mv.s.get(), hist[hi ^ 1].s.get()},
+        run(temporal.get(), {cur.s.get(), useHistory ? prev.s.get() : nullptr, nullptr, nullptr,
+            res.s.get(), mv.s.get(), hist[hi ^ 1].s.get()},
             hist[hi].u.get(), nullptr, DW, DH);
         historyValid = true;
     } else {
@@ -505,7 +520,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     const int dpi = GetDpiForSystem();
     auto S = [&](int v) { return MulDiv(v, dpi, 96); };
     ui = CreateWindowExW(0, L"AUA1", L"AUA1 - AI Upscaling Anywhere 1", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, S(420), S(350), nullptr, nullptr, inst, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, S(420), S(390), nullptr, nullptr, inst, nullptr);
     HFONT font = CreateFontW(-S(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, L"Segoe UI");
     auto ctl = [&](PCWSTR cls, PCWSTR text, DWORD style, int x, int y, int w, int h, int id) {
         HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), ui, HMENU(INT_PTR(id)), inst, nullptr);
@@ -530,10 +545,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     fpsBox = combo(L"Contador:", 151, {L"Desligado", L"Só FPS", L"Detalhado"}, 1);
     tmpBox = ctl(L"BUTTON", L"Temporal (custa GPU)", BS_AUTOCHECKBOX, 105, 186, 145, 24, 4);
     vsBox = ctl(L"BUTTON", L"VSync", BS_AUTOCHECKBOX, 265, 186, 100, 24, 5);
+    ctl(L"STATIC", L"Detalhe IA:", 0, 12, 220, 88, 22, 0);
+    aiStrengthBox = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 105, 216, 125, 200, 0);
+    for (auto item : {L"Conservadora (65%)", L"Equilibrada (85%)", L"Intensa (100%)"})
+        SendMessageW(aiStrengthBox, CB_ADDSTRING, 0, LPARAM(item));
+    SendMessageW(aiStrengthBox, CB_SETCURSEL, 1, 0);
+    hudProtectBox = ctl(L"BUTTON", L"Proteger HUD/texto", BS_AUTOCHECKBOX, 242, 218, 148, 24, 6);
     CheckDlgButton(ui, 4, BST_UNCHECKED); // opt-in: avoids motion + temporal passes by default
     CheckDlgButton(ui, 5, BST_CHECKED);
-    startBtn = ctl(L"BUTTON", L"Iniciar", 0, 12, 218, 378, 36, 2);
-    status = ctl(L"STATIC", L"Deixe o jogo em modo janela e clique em Iniciar.", 0, 12, 262, 378, 40, 0);
+    CheckDlgButton(ui, 6, BST_CHECKED);
+    startBtn = ctl(L"BUTTON", L"Iniciar", 0, 12, 250, 378, 36, 2);
+    status = ctl(L"STATIC", L"Deixe o jogo em modo janela e clique em Iniciar.", 0, 12, 294, 378, 40, 0);
     RegisterHotKey(ui, 1, MOD_CONTROL | MOD_ALT, 'S');
     RegisterHotKey(ui, 2, MOD_CONTROL | MOD_ALT, 'A');
     refresh();
