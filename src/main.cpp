@@ -1,9 +1,7 @@
 // AUA1 - AI Upscaling Anywhere 1 (optimized prototype)
 #define NOMINMAX
 #include <windows.h>
-#include <timeapi.h>
 #include <d3d11.h>
-#include <d3d11_4.h>
 #include <dxgi1_5.h>
 #include <dwmapi.h>
 #include <magnification.h>
@@ -90,9 +88,9 @@ public:
         // overlay-only redraw. Treat both as one frame for the sampling cadence.
         if (frameAttempted_) return;
         frameAttempted_ = true;
-        // Timestamp/disjoint queries are diagnostic only. Sample one frame in four
+        // Timestamp/disjoint queries are diagnostic only. Sample one frame in eight
         // to keep the profiler itself from adding avoidable driver overhead.
-        if (active_ || slots_[next_].pending || ((frameCounter_++ & 3u) != 0u)) return;
+        if (active_ || slots_[next_].pending || ((frameCounter_++ & 7u) != 0u)) return;
         auto& slot = slots_[next_];
         slot.used.fill(false);
         context->Begin(slot.disjoint.get());
@@ -181,7 +179,7 @@ class GpuFrameGate {
         com_ptr<ID3D11Query> complete;
         bool pending{};
     };
-    std::array<Slot, 2> slots_{};
+    std::array<Slot, 1> slots_{};
     int active_{-1};
     size_t next_{};
 public:
@@ -279,7 +277,7 @@ wdx::Direct3D11::IDirect3DDevice rtDev{nullptr};
 cap::Direct3D11CaptureFramePool pool{nullptr};
 cap::GraphicsCaptureSession session{nullptr};
 cap::Direct3D11CaptureFrame pendingFrame{nullptr}; // quadro mais novo aguardando a GPU
-bool gotFrame, timerRaised;
+bool gotFrame;
 ULONGLONG startTick;
 // Sincronia: um quadro por atualizacao do monitor, sempre o mais novo, sem bloquear a thread.
 HANDLE latencyHandle;
@@ -311,18 +309,6 @@ void showSystemCursor(bool show) {
     cursorHidden = !show;
 }
 
-// Sem isso, um jogo sem limite de FPS deixa o AUA1 no fim da fila da GPU.
-void raiseGpuPriority() {
-    using Fn = LONG(WINAPI*)(HANDLE, int);
-    if (HMODULE gdi = GetModuleHandleW(L"gdi32.dll"))
-        if (auto set = reinterpret_cast<Fn>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass")))
-            set(GetCurrentProcess(), 4); // HIGH; ignorado se o Windows negar
-    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
-    if (auto dxgi = dev.try_as<IDXGIDevice1>()) {
-        dxgi->SetGPUThreadPriority(7);
-        dxgi->SetMaximumFrameLatency(1);
-    }
-}
 winrt::Windows::Graphics::SizeInt32 poolSize;
 Tex cur, prev, mv, f0, f1, res, hist[2], icon, fa, fb, hud;
 int W, H, DW, DH, VX, VY, hi;
@@ -635,7 +621,6 @@ void stop() {
     if (pool) pool.Close();
     session = nullptr; pool = nullptr;
     pendingFrame = nullptr; icon = Tex{}; lastCursor = nullptr; dirty = false;
-    if (timerRaised) { timeEndPeriod(1); timerRaised = false; }
     if (latencyHandle) { CloseHandle(latencyHandle); latencyHandle = nullptr; }
     slotHeld = false; slotWaitSince = 0; lastShownQpc = 0; worstShownMs = 0.0;
     ClipCursor(nullptr);
@@ -673,12 +658,9 @@ void start() {
         D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
         check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             &fl, 1, D3D11_SDK_VERSION, dev.put(), nullptr, ctx.put()));
-        // CreateFreeThreaded dispatches frame-pool work on an internal worker thread.
-        // D3D11 immediate contexts are single-threaded by default; enable the
-        // driver's critical-section protection before handing this device to WGC.
-        com_ptr<ID3D11Multithread> multithreadContext;
-        check_hresult(ctx->QueryInterface(IID_PPV_ARGS(multithreadContext.put())));
-        multithreadContext->SetMultithreadProtected(TRUE);
+        // The FreeThreaded WGC callback only signals frameEvent. All immediate-context
+        // D3D11 work (copy, dispatch, queries and draw) stays on this render/UI thread;
+        // do not add a per-call multithread critical section to this single-thread path.
         check_hresult(dev->CreateComputeShader(g_cs_motion, sizeof g_cs_motion, nullptr, motion.put()));
         check_hresult(dev->CreateComputeShader(g_cs_conv1, sizeof g_cs_conv1, nullptr, conv1.put()));
         check_hresult(dev->CreateComputeShader(g_cs_conv2, sizeof g_cs_conv2, nullptr, conv2.put()));
@@ -705,7 +687,6 @@ void start() {
         sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
         sd.MinLOD = 0.0f; sd.MaxLOD = 3.402823466e+38F;
         check_hresult(dev->CreateSamplerState(&sd, sampler.put()));
-        raiseGpuPriority();
         gpuProfiler.initialize(dev.get());
         gpuFrameGate.initialize(dev.get());
 
@@ -772,7 +753,6 @@ void start() {
     } catch (...) {}
     session.StartCapture();
     gotFrame = false; startTick = GetTickCount64();
-    timerRaised = timeBeginPeriod(1) == TIMERR_NOERROR;
     W = H = captures = processedFrames = shown = 0;
     captureStaleDrops = gpuBusyDrops = presentBusyDrops = 0;
     captureAgeMs = captureIntervalMs = cpuSubmitMs = 0.0;
@@ -998,6 +978,10 @@ bool present(bool cursorOn) {
     gpuProfiler.endFrame(ctx.get());
     if (presentHr == DXGI_ERROR_WAS_STILL_DRAWING) {
         ++presentBusyDrops;
+        // The waitable-object signal was consumed before this rejected Present.
+        // Release the local token so the next attempt waits for a fresh signal.
+        slotHeld = false;
+        slotWaitSince = 0;
         return false;
     }
     check_hresult(presentHr);
@@ -1135,7 +1119,7 @@ void tick() {
         const wchar_t* names[]{L"Desligada", L"Leve", L"Alta"};
         wchar_t t[512];
         swprintf_s(t, 512,
-            L"Captura %.0f (intervalo %.1f ms, idade %.1f ms) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | fila GPU %u/2 | descartes captura %d / GPU %d / Present %d\nGPU ms (amostra 1/4): captura %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f | CPU envio %.2f ms | pior quadro %.0f ms",
+            L"Captura %.0f (intervalo %.1f ms, idade %.1f ms) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | fila GPU %u/1 | descartes captura %d / GPU %d / Present %d\nGPU ms (amostra 1/8): captura %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f | CPU envio %.2f ms | pior quadro %.0f ms",
             captureFps, captureIntervalMs, captureAgeMs, processFps, displayFps,
             W, H, DW, DH, names[sel(aiBox)], gpuFrameGate.pendingCount(), captureStaleDrops, gpuBusyDrops, presentBusyDrops,
             gpuProfiler.milliseconds(GpuStage::Capture), gpuProfiler.milliseconds(GpuStage::Motion),
@@ -1303,7 +1287,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         const bool needSlot = work && latencyHandle && !slotHeld && syncEnabled();
         HANDLE waitHandles[]{frameEvent, latencyHandle};
         const DWORD woke = MsgWaitForMultipleObjects(needSlot ? 2 : 1, waitHandles, FALSE,
-            work && !needSlot ? 1 : 50, QS_ALLINPUT);
+            work && !needSlot ? 8 : 50, QS_ALLINPUT);
         if (needSlot && woke == WAIT_OBJECT_0 + 1) slotHeld = true;
         try { tick(); }
         catch (winrt::hresult_error const& e) { stop(); resetIfDeviceLost(); MessageBoxW(ui, e.message().c_str(), L"AUA1", MB_ICONERROR); }
