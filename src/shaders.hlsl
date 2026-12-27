@@ -124,6 +124,27 @@ groupshared float4 G0[100], G1[100];
         float residual = Res.SampleLevel(Lin, uv, 0);
         float residualCap = lerp(.12, .45, saturate(edge * 4.0)) * residualLimit;
         residual = clamp(residual, -residualCap, residualCap);
+
+        // HUD/reticle protection is a cheap local-structure prior, not OCR or
+        // semantic recognition. It detects thin directional strokes and gives
+        // the screen centre / HUD border a modest prior. No extra dispatch or
+        // intermediate texture is needed.
+        const float3 lumaWeights = float3(.299, .587, .114);
+        float2 lineGradient = float2(abs(dot(e - w, lumaWeights)),
+                                     abs(dot(s - n, lumaWeights)));
+        float lineCoherence = abs(lineGradient.x - lineGradient.y) /
+                              (lineGradient.x + lineGradient.y + .012);
+        float fineStructure = saturate((edge - .004) * 10.0) *
+                              (1.0 - .35 * smoothstep(.35, .95, edge));
+        float centerPrior = 1.0 - smoothstep(.025, .18, length(uv - .5));
+        float borderDistance = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+        float borderPrior = 1.0 - smoothstep(.025, .12, borderDistance);
+        float hudPrior = saturate(max(centerPrior * .85, borderPrior * .55));
+        float hudStructure = saturate(fineStructure *
+            (.25 + .45 * lineCoherence + .30 * hudPrior));
+        float hudKeep = saturate(hudProtect) * hudStructure;
+        // Preserve thin UI strokes and reticles from over-aggressive residuals.
+        residual *= lerp(1.0, .58, hudKeep);
         c = saturate(c + residual * neuralGain);
     }
     if (flags & 2) {
