@@ -9,7 +9,8 @@ Esta revisão prioriza sincronização do WGC/D3D11, baixa latência e diagnóst
 - O AUA1 permite apenas um frame pendente no gate GPU. Se a GPU não concluiu o anterior, a captura mais nova é descartada em vez de aumentar a latência com uma fila.
 - O profiler GPU coleta timestamps em 1 de cada 4 frames para diminuir o custo das medições.
 - O status separa capturas intermediárias substituídas, descartes porque a GPU ainda está ocupada e recusas de apresentação pelo DXGI.
-- O overlay não usa um segundo VSync. Ele apresenta com intervalo zero e `DXGI_PRESENT_DO_NOT_WAIT`; o VSync do jogo continua sendo configurado pelo usuário dentro do jogo.
+- O overlay sempre apresenta com intervalo zero e `DXGI_PRESENT_DO_NOT_WAIT`: não cria um segundo relógio de VSync sobre o jogo.
+- A opção `Ritmo adaptativo` usa o waitable object da swap chain para limitar a fila a um frame sem esperar o VSync do overlay. Se um driver entregar um handle que não sinaliza em 250 ms, o AUA1 desativa apenas esse gate e continua com apresentação não bloqueante.
 
 ## Como interpretar o status
 
@@ -29,7 +30,7 @@ Esta revisão prioriza sincronização do WGC/D3D11, baixa latência e diagnóst
 
 ## Sequência de teste sugerida
 
-1. Use janela sem bordas ou janela normal, e deixe o VSync do WD2 ligado para o primeiro teste se esse modo já era o mais suave no Subnautica.
+1. Use janela sem bordas ou janela normal. Teste primeiro com o VSync do jogo desligado e o `Ritmo adaptativo` ligado; depois compare com o VSync do jogo ligado.
 2. Para separar o custo da IA do custo de captura/apresentação, faça uma rodada com IA desligada, Temporal desligado e ML desligado.
 3. Depois repita com IA Leve; só então ligue ML e compare. Alta deve ser testada por último.
 4. Anote as três linhas de status durante uma cena movimentada e outra parada. Se `descartes GPU` subir continuamente e `IA` ficar bem abaixo de `Captura`, a GPU não está acompanhando o custo de reconstrução. Se `idade` já vier alta mesmo com IA desligada, o gargalo está antes da rede neural (captura/composição/janela).
