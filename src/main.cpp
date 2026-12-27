@@ -1,4 +1,4 @@
-// AUA1 - AI Upscaling Anywhere 1 (protótipo)
+// AUA1 - AI Upscaling Anywhere 1 (optimized prototype)
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
@@ -54,13 +54,14 @@ com_ptr<ID3D11VertexShader> vs;
 com_ptr<ID3D11PixelShader> psSharp, psCursor;
 com_ptr<ID3D11Buffer> cbuf;
 com_ptr<ID3D11BlendState> blend;
+com_ptr<ID3D11SamplerState> sampler;
 wdx::Direct3D11::IDirect3DDevice rtDev{nullptr};
 cap::Direct3D11CaptureFramePool pool{nullptr};
 cap::GraphicsCaptureSession session{nullptr};
 winrt::Windows::Graphics::SizeInt32 poolSize;
 Tex cur, prev, mv, f0, f1, res, hist[2], icon, fa, fb, hud;
 int W, H, DW, DH, VX, VY, frames, hi;
-bool valid, ready, hidden;
+bool captureHistoryReady, historyValid, ready, hidden;
 RECT mon, client;
 HCURSOR lastCursor;
 POINT lastPos, hot;
@@ -79,19 +80,41 @@ Tex make(int w, int h, DXGI_FORMAT f, bool uav = true, const void* init = nullpt
 
 void resize(int w, int h) {
     W = w; H = h;
-    int mw = mon.right - mon.left, mh = mon.bottom - mon.top;
-    float k = std::min(float(mw) / w, float(mh) / h);
+    const int mw = mon.right - mon.left, mh = mon.bottom - mon.top;
+    const float k = std::min(float(mw) / w, float(mh) / h);
     DW = int(w * k); DH = int(h * k); VX = (mw - DW) / 2; VY = (mh - DH) / 2;
+
+    // Only the two capture textures are mandatory. Neural/temporal render targets
+    // are allocated lazily when their feature is actually enabled.
     cur = make(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, false);
-    prev = make(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, false);
-    mv = make((w + 7) / 8, (h + 7) / 8, DXGI_FORMAT_R16G16_FLOAT);
-    f0 = make(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
-    f1 = make(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
-    res = make(w * 2, h * 2, DXGI_FORMAT_R16_FLOAT);
-    fa = make(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true, nullptr, 4);
-    fb = make(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true, nullptr, 4);
-    for (auto& t : hist) t = make(DW, DH, DXGI_FORMAT_R8G8B8A8_UNORM);
-    valid = false;
+    prev = Tex{};
+    mv = Tex{}; f0 = Tex{}; f1 = Tex{}; res = Tex{};
+    fa = Tex{}; fb = Tex{}; hist[0] = Tex{}; hist[1] = Tex{};
+    captureHistoryReady = false;
+    historyValid = false;
+}
+
+void ensureTargets(int ai, bool needMotion, bool needComposite) {
+    // Release feature-specific allocations as soon as that feature is not selected.
+    if (ai != 1) { f0 = Tex{}; f1 = Tex{}; }
+    if (ai != 2) { fa = Tex{}; fb = Tex{}; }
+    if (ai == 0) res = Tex{};
+    if (!needMotion) mv = Tex{};
+    if (!needComposite) { hist[0] = Tex{}; hist[1] = Tex{}; }
+    if (!needComposite) return;
+    if (!hist[0].t) hist[0] = make(DW, DH, DXGI_FORMAT_R8G8B8A8_UNORM);
+    if (!hist[1].t) hist[1] = make(DW, DH, DXGI_FORMAT_R8G8B8A8_UNORM);
+    if (ai > 0 && !res.t) res = make(W * 2, H * 2, DXGI_FORMAT_R16_FLOAT);
+    if (ai == 1) {
+        if (!f0.t) f0 = make(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        if (!f1.t) f1 = make(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    }
+    if (ai == 2) {
+        if (!fa.t) fa = make(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, true, nullptr, 4);
+        if (!fb.t) fb = make(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, true, nullptr, 4);
+    }
+    if (needMotion && !mv.t)
+        mv = make((W + 7) / 8, (H + 7) / 8, DXGI_FORMAT_R16G16_FLOAT);
 }
 
 void run(ID3D11ComputeShader* cs, std::initializer_list<ID3D11ShaderResourceView*> in,
@@ -109,15 +132,15 @@ void run(ID3D11ComputeShader* cs, std::initializer_list<ID3D11ShaderResourceView
 
 int sel(HWND c) { return int(SendMessageW(c, CB_GETCURSEL, 0, 0)); }
 
-// Redimensiona a área do jogo para uma fração da tela (Qualidade, Balanceado, Desempenho)
 void fitGame(int mode) {
     if (mode <= 0) return;
     const float K[]{0, 1 / 1.5f, .6f, .5f};
     RECT wr, cr;
     GetWindowRect(game, &wr); GetClientRect(game, &cr);
-    int mw = mon.right - mon.left, mh = mon.bottom - mon.top;
-    int tw = int(mw * K[mode] + .5f) & ~1, th = int(mh * K[mode] + .5f) & ~1;
-    int ww = tw + (wr.right - wr.left) - cr.right, wh = th + (wr.bottom - wr.top) - cr.bottom;
+    const int mw = mon.right - mon.left, mh = mon.bottom - mon.top;
+    const int tw = int(mw * K[mode] + .5f) & ~1, th = int(mh * K[mode] + .5f) & ~1;
+    const int ww = tw + (wr.right - wr.left) - cr.right;
+    const int wh = th + (wr.bottom - wr.top) - cr.bottom;
     orig = wr;
     resized = SetWindowPos(game, nullptr, mon.left + (mw - ww) / 2, mon.top + (mh - wh) / 2, ww, wh,
         SWP_NOZORDER | SWP_NOACTIVATE) != 0;
@@ -142,8 +165,8 @@ void stop() {
 }
 
 void start() {
-    int i = int(SendMessageW(list, CB_GETCURSEL, 0, 0));
-    if (i < 0 || !IsWindow(windows[i])) return;
+    const int i = int(SendMessageW(list, CB_GETCURSEL, 0, 0));
+    if (i < 0 || i >= int(windows.size()) || !IsWindow(windows[i])) return;
     game = windows[i];
     if (!dev) {
         D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
@@ -159,12 +182,23 @@ void start() {
         check_hresult(dev->CreateVertexShader(g_vs_main, sizeof g_vs_main, nullptr, vs.put()));
         check_hresult(dev->CreatePixelShader(g_ps_sharp, sizeof g_ps_sharp, nullptr, psSharp.put()));
         check_hresult(dev->CreatePixelShader(g_ps_cursor, sizeof g_ps_cursor, nullptr, psCursor.put()));
+
         D3D11_BUFFER_DESC bd{sizeof(CB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
         check_hresult(dev->CreateBuffer(&bd, nullptr, cbuf.put()));
         D3D11_BLEND_DESC b{};
         b.RenderTarget[0] = {TRUE, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD,
             D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL};
         check_hresult(dev->CreateBlendState(&b, blend.put()));
+
+        // Bind an explicit linear/clamp sampler. The original project sampled with
+        // an unbound sampler slot, leaving filtering behavior driver-dependent.
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        sd.MinLOD = 0.0f; sd.MaxLOD = 3.402823466e+38F;
+        check_hresult(dev->CreateSamplerState(&sd, sampler.put()));
+
         com_ptr<::IInspectable> insp;
         check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dev.as<IDXGIDevice>().get(), insp.put()));
         rtDev = insp.as<wdx::Direct3D11::IDirect3DDevice>();
@@ -174,7 +208,7 @@ void start() {
     GetMonitorInfoW(MonitorFromWindow(game, MONITOR_DEFAULTTONEAREST), &mi);
     mon = mi.rcMonitor;
     fitGame(sel(resBox));
-    int mw = mon.right - mon.left, mh = mon.bottom - mon.top;
+    const int mw = mon.right - mon.left, mh = mon.bottom - mon.top;
     overlay = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
         L"AUA1O", L"", WS_POPUP, mon.left, mon.top, mw, mh, nullptr, nullptr, nullptr, nullptr);
     SetLayeredWindowAttributes(overlay, 0, 255, LWA_ALPHA);
@@ -206,12 +240,13 @@ void start() {
     try { session.IsBorderRequired(false); } catch (...) {}
     try { session.MinUpdateInterval(std::chrono::milliseconds(1)); } catch (...) {}
     session.StartCapture();
-    W = H = frames = shown = 0; ready = hidden = false; lastCursor = nullptr; tick0 = GetTickCount64();
+    W = H = frames = shown = 0; ready = hidden = false;
+    captureHistoryReady = historyValid = false;
+    lastCursor = nullptr; tick0 = GetTickCount64();
     SetWindowTextW(startBtn, L"Parar (Ctrl+Alt+S)");
     SetForegroundWindow(game);
 }
 
-// Desenha o cursor sobre preto e branco para recuperar a transparência de qualquer tipo de cursor
 void loadCursor(HCURSOR c) {
     constexpr int N = 128;
     BITMAPINFO bi{{sizeof(BITMAPINFOHEADER), N, -N, 1, 32, BI_RGB}};
@@ -226,7 +261,7 @@ void loadCursor(HCURSOR c) {
         for (int i = 0; i < N * N; i++)
             if (!pass) black[i] = bits[i] & 0xFFFFFF;
             else {
-                int a = 255 - std::clamp(int(bits[i] & 255) - int(black[i] & 255), 0, 255);
+                const int a = 255 - std::clamp(int(bits[i] & 255) - int(black[i] & 255), 0, 255);
                 black[i] |= DWORD(a) << 24;
             }
     }
@@ -241,7 +276,7 @@ void loadCursor(HCURSOR c) {
 }
 
 void process(cap::Direct3D11CaptureFrame const& frame) {
-    auto size = frame.ContentSize();
+    const auto size = frame.ContentSize();
     if (size.Width != poolSize.Width || size.Height != poolSize.Height) {
         poolSize = size;
         pool.Recreate(rtDev, FMT, 2, size);
@@ -252,55 +287,87 @@ void process(cap::Direct3D11CaptureFrame const& frame) {
     check_hresult(access->GetInterface(IID_PPV_ARGS(tex.put())));
     D3D11_TEXTURE2D_DESC d; tex->GetDesc(&d);
     RECT wr{}; DwmGetWindowAttribute(game, DWMWA_EXTENDED_FRAME_BOUNDS, &wr, sizeof wr);
-    int x = std::max(0L, client.left - wr.left), y = std::max(0L, client.top - wr.top);
-    int w = std::min<int>(client.right - client.left, int(d.Width) - x);
-    int h = std::min<int>(client.bottom - client.top, int(d.Height) - y);
+    const int x = std::max(0L, client.left - wr.left), y = std::max(0L, client.top - wr.top);
+    const int w = std::min<int>(client.right - client.left, int(d.Width) - x);
+    const int h = std::min<int>(client.bottom - client.top, int(d.Height) - y);
     if (w < 16 || h < 16) return;
     if (w != W || h != H) resize(w, h);
-    std::swap(cur, prev);
+
+    const int ai = sel(aiBox);
+    const bool temporalEnabled = IsDlgButtonChecked(ui, 4) == BST_CHECKED;
+    if (temporalEnabled && !prev.t)
+        prev = make(W, H, DXGI_FORMAT_B8G8R8A8_UNORM, false);
+    if (!temporalEnabled) {
+        prev = Tex{};
+        captureHistoryReady = false;
+    }
+    const bool useHistory = temporalEnabled && captureHistoryReady && historyValid;
+    if (useHistory) std::swap(cur, prev);
     D3D11_BOX box{UINT(x), UINT(y), 0, UINT(x + w), UINT(y + h), 1};
     ctx->CopySubresourceRegion(cur.t.get(), 0, 0, 0, 0, tex.get(), 0, &box);
 
-    int ai = sel(aiBox);
-    bool tmp = IsDlgButtonChecked(ui, 4) && valid;
-    CB cb{{UINT(W), UINT(H)}, {UINT(DW), UINT(DH)}, SendMessageW(sharpBox, CB_GETCURSEL, 0, 0) / 4.f,
-        UINT(ai > 0) | (tmp ? 2u : 0u), {float(VX), float(VY)}};
+    const bool needComposite = ai > 0 || temporalEnabled;
+    ensureTargets(ai, useHistory, needComposite);
+
+    CB cb{{UINT(W), UINT(H)}, {UINT(DW), UINT(DH)},
+        float(SendMessageW(sharpBox, CB_GETCURSEL, 0, 0)) / 4.f,
+        UINT(ai > 0) | (useHistory ? 2u : 0u) | (!needComposite ? 4u : 0u),
+        {float(VX), float(VY)}};
     ctx->UpdateSubresource(cbuf.get(), 0, nullptr, &cb, 0, 0);
     ID3D11Buffer* b = cbuf.get();
     ctx->CSSetConstantBuffers(0, 1, &b);
-    if (tmp) run(motion.get(), {cur.s.get(), prev.s.get()}, mv.u.get(), nullptr, (W + 7) / 8, (H + 7) / 8);
+    ID3D11SamplerState* ss = sampler.get();
+    ctx->CSSetSamplers(0, 1, &ss);
+
+    if (useHistory)
+        run(motion.get(), {cur.s.get(), prev.s.get()}, mv.u.get(), nullptr, (W + 7) / 8, (H + 7) / 8);
     if (ai == 2) {
         run(h1.get(), {cur.s.get()}, fa.u.get(), nullptr, W, H);
         run(h2.get(), {nullptr, nullptr, fa.s.get()}, fb.u.get(), nullptr, W, H);
         run(h3.get(), {nullptr, nullptr, fb.s.get()}, res.u.get(), nullptr, W, H);
-    }
-    if (ai == 1) {
+    } else if (ai == 1) {
         run(conv1.get(), {cur.s.get()}, f0.u.get(), f1.u.get(), W, H);
         run(conv2.get(), {nullptr, nullptr, f0.s.get(), f1.s.get()}, res.u.get(), nullptr, W, H);
     }
-    hi ^= 1;
-    run(temporal.get(), {cur.s.get(), nullptr, nullptr, nullptr, res.s.get(), mv.s.get(), hist[hi ^ 1].s.get()},
-        hist[hi].u.get(), nullptr, DW, DH);
-    valid = true;
+
+    // Critical fast path: no neural or temporal compute pass when both are off.
+    // The final pixel shader samples the captured image directly at display size.
+    if (needComposite) {
+        hi ^= 1;
+        run(temporal.get(), {cur.s.get(), nullptr, nullptr, nullptr, res.s.get(), mv.s.get(), hist[hi ^ 1].s.get()},
+            hist[hi].u.get(), nullptr, DW, DH);
+        historyValid = true;
+    } else {
+        historyValid = false;
+    }
+    captureHistoryReady = temporalEnabled;
     frames++;
 }
 
 void present(bool cursorOn) {
-    float black[4]{0, 0, 0, 1};
+    const float black[4]{0, 0, 0, 1};
     ID3D11RenderTargetView* r = rtv.get();
     ID3D11Buffer* b = cbuf.get();
+    ID3D11SamplerState* ss = sampler.get();
     ctx->OMSetRenderTargets(1, &r, nullptr);
-    ctx->ClearRenderTargetView(r, black);
+    ctx->ClearRenderTargetView(rtv.get(), black);
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->VSSetShader(vs.get(), nullptr, 0);
     ctx->PSSetShader(psSharp.get(), nullptr, 0);
     ctx->PSSetConstantBuffers(0, 1, &b);
-    ID3D11ShaderResourceView* s = hist[hi].s.get(), *none = nullptr;
-    ctx->PSSetShaderResources(6, 1, &s);
+    ctx->PSSetSamplers(0, 1, &ss);
+
+    ID3D11ShaderResourceView* srcView = cur.s.get();
+    ID3D11ShaderResourceView* histView = hist[hi].s.get();
+    ID3D11ShaderResourceView* none = nullptr;
+    ctx->PSSetShaderResources(0, 1, &srcView);
+    ctx->PSSetShaderResources(6, 1, &histView);
     D3D11_VIEWPORT v{float(VX), float(VY), float(DW), float(DH), 0, 1};
     ctx->RSSetViewports(1, &v);
     ctx->Draw(3, 0);
+    ctx->PSSetShaderResources(0, 1, &none);
     ctx->PSSetShaderResources(6, 1, &none);
+
     ctx->OMSetBlendState(blend.get(), nullptr, ~0u);
     ctx->PSSetShader(psCursor.get(), nullptr, 0);
     auto quad = [&](Tex const& t, float x, float y, float w, float h) {
@@ -311,10 +378,12 @@ void present(bool cursorOn) {
         ctx->Draw(3, 0);
     };
     if (cursorOn && icon.s) {
-        float k = float(DW) / W;
-        quad(icon, VX + (lastPos.x - client.left - hot.x) * k, VY + (lastPos.y - client.top - hot.y) * k, 128 * k, 128 * k);
+        const float k = float(DW) / W;
+        quad(icon, VX + (lastPos.x - client.left - hot.x) * k,
+            VY + (lastPos.y - client.top - hot.y) * k, 128 * k, 128 * k);
     }
     if (hud.s && sel(fpsBox) > 0) quad(hud, VX + 10.f, VY + 10.f, float(hudW), float(hudH));
+    ctx->PSSetShaderResources(7, 1, &none);
     ctx->OMSetBlendState(nullptr, nullptr, ~0u);
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
     check_hresult(chain->Present(IsDlgButtonChecked(ui, 5) ? 1 : 0, 0));
@@ -338,7 +407,8 @@ void drawHud(const wchar_t* text) {
     DrawTextW(dc, text, -1, &r, 0);
     GdiFlush();
     for (int i = 0; i < hudW * hudH; i++) {
-        DWORD g = (bits[i] >> 8) & 255, a = g > 170 ? g : 170; // fundo escuro translúcido
+        const DWORD g = (bits[i] >> 8) & 255;
+        const DWORD a = g > 170 ? g : 170;
         bits[i] = (a << 24) | (g << 8);
     }
     hud = make(hudW, hudH, DXGI_FORMAT_B8G8R8A8_UNORM, false, bits);
@@ -348,8 +418,8 @@ void drawHud(const wchar_t* text) {
 
 void tick() {
     if (!IsWindow(game)) return stop();
-    if (GetForegroundWindow() != game || IsIconic(game)) { // Alt+Tab: solta o mouse e esconde
-        if (!hidden) { ShowWindow(overlay, SW_HIDE); ClipCursor(nullptr); MagShowSystemCursor(TRUE); hidden = true; valid = false; }
+    if (GetForegroundWindow() != game || IsIconic(game)) {
+        if (!hidden) { ShowWindow(overlay, SW_HIDE); ClipCursor(nullptr); MagShowSystemCursor(TRUE); hidden = true; captureHistoryReady = false; historyValid = false; }
         while (pool.TryGetNextFrame()) {}
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
         return;
@@ -361,13 +431,13 @@ void tick() {
     if (!ready) return;
     WaitForSingleObject(frameEvent, 4);
     cap::Direct3D11CaptureFrame frame{nullptr};
-    while (auto f = pool.TryGetNextFrame()) frame = f; // sempre o quadro mais novo
+    while (auto f = pool.TryGetNextFrame()) frame = f;
 
     CURSORINFO ci{sizeof ci};
     GetCursorInfo(&ci);
-    bool on = ci.flags & CURSOR_SHOWING;
-    bool moved = ci.ptScreenPos.x != lastPos.x || ci.ptScreenPos.y != lastPos.y || (on ? ci.hCursor : nullptr) != lastCursor;
-    ClipCursor(&client); // mouse fica na janela real; cliques chegam no lugar certo
+    const bool on = ci.flags & CURSOR_SHOWING;
+    const bool moved = ci.ptScreenPos.x != lastPos.x || ci.ptScreenPos.y != lastPos.y || (on ? ci.hCursor : nullptr) != lastCursor;
+    ClipCursor(&client);
     MagShowSystemCursor(FALSE);
     lastPos = ci.ptScreenPos;
     if (on && ci.hCursor != lastCursor) loadCursor(ci.hCursor);
@@ -375,9 +445,9 @@ void tick() {
     if (frame) process(frame);
     if (W && (frame || moved || dirty)) { present(on); ready = dirty = false; }
 
-    ULONGLONG ms = GetTickCount64() - tick0;
+    const ULONGLONG ms = GetTickCount64() - tick0;
     if (ms >= 500) {
-        double game_fps = frames * 1000.0 / ms, screen_fps = shown * 1000.0 / ms;
+        const double game_fps = frames * 1000.0 / ms, screen_fps = shown * 1000.0 / ms;
         const wchar_t* names[]{L"Desligada", L"Leve", L"Alta"};
         wchar_t t[256];
         swprintf_s(t, 256, L"Jogo %.0f FPS | Tela %.0f FPS | %.1f ms\n%dx%d -> %dx%d | IA %ls | VSync %ls",
@@ -432,7 +502,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     RegisterClassW(&wc);
     wc.lpfnWndProc = DefWindowProcW; wc.lpszClassName = L"AUA1O";
     RegisterClassW(&wc);
-    int dpi = GetDpiForSystem();
+    const int dpi = GetDpiForSystem();
     auto S = [&](int v) { return MulDiv(v, dpi, 96); };
     ui = CreateWindowExW(0, L"AUA1", L"AUA1 - AI Upscaling Anywhere 1", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, S(420), S(350), nullptr, nullptr, inst, nullptr);
@@ -458,9 +528,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     resBox = combo(L"Resolução:", 85, {L"Não alterar o jogo", L"Qualidade (67% da tela)", L"Balanceado (60%)", L"Desempenho (50%)"}, 1);
     aiBox = combo(L"IA (Ctrl+Alt+A):", 118, {L"Desligada", L"Leve", L"Alta (mais pesada)"}, 1);
     fpsBox = combo(L"Contador:", 151, {L"Desligado", L"Só FPS", L"Detalhado"}, 1);
-    tmpBox = ctl(L"BUTTON", L"Temporal", BS_AUTOCHECKBOX, 105, 186, 120, 24, 4);
-    vsBox = ctl(L"BUTTON", L"VSync", BS_AUTOCHECKBOX, 240, 186, 100, 24, 5);
-    CheckDlgButton(ui, 4, BST_CHECKED); CheckDlgButton(ui, 5, BST_CHECKED);
+    tmpBox = ctl(L"BUTTON", L"Temporal (custa GPU)", BS_AUTOCHECKBOX, 105, 186, 145, 24, 4);
+    vsBox = ctl(L"BUTTON", L"VSync", BS_AUTOCHECKBOX, 265, 186, 100, 24, 5);
+    CheckDlgButton(ui, 4, BST_UNCHECKED); // opt-in: avoids motion + temporal passes by default
+    CheckDlgButton(ui, 5, BST_CHECKED);
     startBtn = ctl(L"BUTTON", L"Iniciar", 0, 12, 218, 378, 36, 2);
     status = ctl(L"STATIC", L"Deixe o jogo em modo janela e clique em Iniciar.", 0, 12, 262, 378, 40, 0);
     RegisterHotKey(ui, 1, MOD_CONTROL | MOD_ALT, 'S');

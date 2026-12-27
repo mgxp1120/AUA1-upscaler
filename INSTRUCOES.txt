@@ -1,0 +1,41 @@
+AUA1 — pacote de otimização (substituição de arquivos)
+
+O ZIP contém somente os dois arquivos de código alterados:
+  src/main.cpp
+  src/shaders.hlsl
+
+INSTALAÇÃO
+1. Baixe/extraia uma cópia do repositório AUA1-upscaler.
+2. Extraia este ZIP diretamente na raiz dessa cópia.
+3. Confirme que src/main.cpp e src/shaders.hlsl foram substituídos.
+4. NÃO apague nem substitua .github, CMakeLists.txt, src/weights.hlsli ou
+   src/weights_hq.hlsli.
+5. Faça upload/commit dos dois arquivos no repositório atual.
+6. Abra Actions no GitHub e aguarde o workflow "build". Baixe o artefato AUA1.
+
+ALTERAÇÕES
+- Caminho direto de upscale quando IA e Temporal estão desligados: evita o
+  dispatch de composição em resolução de saída e usa o pixel shader para escalar.
+- Temporal vem desligado por padrão; passa a ser opcional porque estima movimento
+  e faz composição em todos os pixels da tela.
+- Buffers de IA, histórico e movimento são alocados sob demanda e liberados quando
+  o recurso correspondente é desligado.
+- Busca de movimento reduzida de 24 candidatos x 16 amostras para 12 x 8.
+- Composição temporal usa vizinhança cruzada de 4 amostras e reduz a influência
+  do histórico em bordas fortes, ajudando a evitar rastros em HUDs/textos.
+- Resíduo neural é moderado em bordas de alto contraste para proteger contornos
+  finos e elementos de interface.
+- Sampler linear/clamp explícito, em vez de depender de um slot de sampler vazio.
+- Verificações de limites nos shaders compute para evitar trabalho fora da imagem.
+
+NOTAS IMPORTANTES
+- Os pesos atuais da IA foram preservados. Não foram regenerados nem retreinados:
+  o repositório não contém um conjunto de capturas de jogos nem uma avaliação
+  objetiva que permita afirmar que novos pesos melhorariam a reconstrução.
+- A otimização não pode prometer perda zero de FPS ou qualidade idêntica em toda
+  GPU. O ganho real depende do jogo, da resolução, da GPU e do modo selecionado.
+- Não foi incluído FXAA pós-processamento: ele pode suavizar letras e HUDs e
+  apagar detalhes que a rede tenta reconstruir. Prefira AA do próprio jogo,
+  testando TAA/FXAA em baixa intensidade quando disponível.
+- O build precisa ser validado pelo GitHub Actions em Windows. Este ambiente não
+  possui MSVC/Windows SDK/FXC nem permite executar o .exe ou medir FPS no PC alvo.

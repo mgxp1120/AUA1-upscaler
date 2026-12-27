@@ -1,4 +1,4 @@
-// AUA1: movimento -> rede neural -> acúmulo temporal -> nitidez
+// AUA1: capture -> edge-aware neural residual -> optional temporal blend -> final upscale
 #include "weights.hlsli"
 #include "weights_hq.hlsli"
 cbuffer C : register(b0) { uint2 src; uint2 outSize; float sharp; uint flags; float2 off; };
@@ -20,23 +20,29 @@ RWTexture2D<unorm float4> OutH : register(u0);
 int2 inSrc(int2 p) { return clamp(p, int2(0, 0), int2(src) - 1); }
 float Y(Texture2D<float4> t, int2 p) { return dot(t[inSrc(p)].rgb, float3(.299, .587, .114)); }
 
-// Busca de movimento em 3 passos por bloco 8x8 (cur(p) ~= prev(p + v))
+// Eight spatially distributed samples per block (rather than a 4x4 grid).
 float sad(int2 o, int2 v) {
     float s = 0;
-    [loop] for (int i = 0; i < 16; i++) {
-        int2 p = o + int2(i % 4, i / 4) * 2 + 1;
+    [unroll] for (int i = 0; i < 8; i++) {
+        int2 p = o + int2((i * 5) & 7, (i * 3) & 7);
         s += abs(Y(Cur, p) - Y(Prev, p + v));
     }
     return s;
 }
+
+// Coarse-to-fine cross search: 12 candidates x 8 samples instead of
+// 24 candidates x 16 samples. Temporal is opt-in because this pass costs GPU time.
 [numthreads(8, 8, 1)] void cs_motion(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (src.x + 7) / 8 || id.y >= (src.y + 7) / 8) return;
     int2 o = id.xy * 8, best = 0;
-    float bs = sad(o, int2(0, 0)) - .03; // favorece parado (HUD)
-    [loop] for (int radius = 4; radius > 0; radius /= 2) {
+    float bs = sad(o, best);
+    [unroll] for (int step = 0; step < 3; step++) {
+        int radius = 4 >> step;
         int2 c = best;
-        [loop] for (int k = 0; k < 9; k++) {
-            if (k == 4) continue;
-            int2 v = c + (int2(k % 3, k / 3) - 1) * radius;
+        [unroll] for (int k = 0; k < 4; k++) {
+            int2 d = (k == 0) ? int2(-1, 0) : (k == 1) ? int2(1, 0) :
+                     (k == 2) ? int2(0, -1) : int2(0, 1);
+            int2 v = c + d * radius;
             float s = sad(o, v);
             if (s < bs) { bs = s; best = v; }
         }
@@ -45,6 +51,7 @@ float sad(int2 o, int2 v) {
 }
 
 [numthreads(8, 8, 1)] void cs_conv1(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= src.x || id.y >= src.y) return;
     float4 a = B1a, b = B1b;
     [unroll] for (int t = 0; t < 9; t++) {
         float x = Y(Cur, int2(id.xy) + int2(t % 3, t / 3) - 1);
@@ -56,6 +63,7 @@ float sad(int2 o, int2 v) {
 }
 
 [numthreads(8, 8, 1)] void cs_conv2(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= src.x || id.y >= src.y) return;
     float4 a = B2a, b = B2b;
     [unroll] for (int t = 0; t < 9; t++) {
         int2 p = inSrc(int2(id.xy) + int2(t % 3, t / 3) - 1);
@@ -67,32 +75,50 @@ float sad(int2 o, int2 v) {
     [unroll] for (uint k = 0; k < 4; k++) OutRes[id.xy * 2 + uint2(k & 1, k >> 1)] = r[k];
 }
 
+// Edge-aware composition: protect thin HUD glyphs and high-contrast edges from
+// neural overshoot and temporal ghosting. The learned residual remains strongest
+// in low/medium-contrast regions where missing detail is most ambiguous.
 [numthreads(8, 8, 1)] void cs_temporal(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= outSize.x || id.y >= outSize.y) return;
     float2 uv = (id.xy + .5) / outSize;
     float3 c = Cur.SampleLevel(Lin, uv, 0).rgb;
-    if (flags & 1) c = saturate(c + Res.SampleLevel(Lin, uv, 0));
+    int2 p = inSrc(int2(uv * src));
+    float y0 = Y(Cur, p);
+    float edge = 0;
+    float3 n = Cur[inSrc(p + int2(0, -1))].rgb;
+    float3 s = Cur[inSrc(p + int2(0,  1))].rgb;
+    float3 w = Cur[inSrc(p + int2(-1, 0))].rgb;
+    float3 e = Cur[inSrc(p + int2( 1, 0))].rgb;
+    edge = max(max(abs(dot(n, float3(.299,.587,.114)) - y0), abs(dot(s, float3(.299,.587,.114)) - y0)),
+               max(abs(dot(w, float3(.299,.587,.114)) - y0), abs(dot(e, float3(.299,.587,.114)) - y0)));
+    float edgeGuard = 1 - smoothstep(.06, .22, edge);
+
+    if (flags & 1) {
+        float residual = Res.SampleLevel(Lin, uv, 0);
+        float neuralWeight = lerp(.30, 1.0, edgeGuard);
+        c = saturate(c + residual * neuralWeight);
+    }
     if (flags & 2) {
-        int2 p = int2(uv * src);
-        float3 lo = c, hi = c;
-        [unroll] for (int k = 0; k < 9; k++) {
-            float3 n = Cur[inSrc(p + int2(k % 3, k / 3) - 1)].rgb;
-            lo = min(lo, n); hi = max(hi, n);
-        }
-        float2 huv = uv + Mv[p / 8] / src;
-        if (all(huv == saturate(huv))) {
-            float3 h = Hist.SampleLevel(Lin, huv, 0).rgb, k = clamp(h, lo, hi);
-            c = lerp(c, k, .6 * saturate(1 - 6 * length(h - c))); // muda muito = descarta histórico
+        float2 huv = uv + Mv[p / 8] / float2(src);
+        if (all(huv >= 0) && all(huv <= 1)) {
+            float3 lo = min(c, min(min(n, s), min(w, e)));
+            float3 hi = max(c, max(max(n, s), max(w, e)));
+            float3 h = Hist.SampleLevel(Lin, huv, 0).rgb;
+            float3 clipped = clamp(h, lo, hi);
+            float temporalWeight = .6 * edgeGuard * saturate(1 - 6 * length(h - c));
+            c = lerp(c, clipped, temporalWeight);
         }
     }
     OutH[id.xy] = float4(c, 1);
 }
 
-// Modo IA Alta: 16 canais, 3 camadas
+// High-quality mode: 16 channels, 3 convolution layers. Weights are kept intact.
 Texture2DArray<float4> FA : register(t2);
 RWTexture2DArray<float4> OA : register(u0);
 float4 leaky(float4 a) { return max(a, .1 * a); }
 
 [numthreads(8, 8, 1)] void cs_h1(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= src.x || id.y >= src.y) return;
     float4 a[4] = { C1[0], C1[1], C1[2], C1[3] };
     [unroll] for (int t = 0; t < 9; t++) {
         float x = (Y(Cur, int2(id.xy) + int2(t % 3, t / 3) - 1) - .5) * 2;
@@ -108,10 +134,12 @@ float4 leaky(float4 a) { return max(a, .1 * a); }
             [unroll] for (int g = 0; g < 4; g++) a[g] += mul(x, Q[(t * 4 + g) * 4 + h]); } }
 
 [numthreads(8, 8, 1)] void cs_h2(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= src.x || id.y >= src.y) return;
     CONV(Q2, C2)
     [unroll] for (int k = 0; k < 4; k++) OA[uint3(id.xy, k)] = leaky(a[k]);
 }
 [numthreads(8, 8, 1)] void cs_h3(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= src.x || id.y >= src.y) return;
     CONV(Q3, C3)
     float4 r = C4;
     [unroll] for (int m = 0; m < 4; m++) r += mul(leaky(a[m]), Q4[m]);
@@ -126,9 +154,30 @@ V vs_main(uint i : SV_VertexID) {
     return o;
 }
 float3 H(int2 p) { return Hist[clamp(p, int2(0, 0), int2(outSize) - 1)].rgb; }
-float4 ps_sharp(V i) : SV_Target { // nitidez adaptativa ao contraste (estilo CAS)
+
+float4 ps_sharp(V i) : SV_Target {
+    // Fast path: bypass the full-resolution compute intermediate entirely.
+    // With 0% sharpening, this is one linear sample per displayed pixel.
+    if (flags & 4) {
+        float3 c = Cur.SampleLevel(Lin, i.uv, 0).rgb;
+        if (sharp > 0.001) {
+            int2 p = inSrc(int2(i.uv * src));
+            float3 n = Cur.Load(int3(inSrc(p + int2(0, -1)), 0)).rgb;
+            float3 s = Cur.Load(int3(inSrc(p + int2(0,  1)), 0)).rgb;
+            float3 w = Cur.Load(int3(inSrc(p + int2(-1, 0)), 0)).rgb;
+            float3 e = Cur.Load(int3(inSrc(p + int2( 1, 0)), 0)).rgb;
+            float3 mn = min(c, min(min(n, s), min(w, e)));
+            float3 mx = max(c, max(max(n, s), max(w, e)));
+            // Slightly narrower source-space kernel keeps thin UI strokes intact.
+            float3 k = -.12 * sharp * sqrt(saturate(min(mn, 1 - mx) / max(mx, 1e-4)));
+            c = saturate((c + (n + s + w + e) * k) / (1 + 4 * k));
+        }
+        return float4(c, 1);
+    }
+
     int2 p = int2(i.pos.xy - off);
-    float3 c = H(p), n = H(p + int2(0, -1)), s = H(p + int2(0, 1)), w = H(p + int2(-1, 0)), e = H(p + int2(1, 0));
+    float3 c = H(p), n = H(p + int2(0, -1)), s = H(p + int2(0, 1));
+    float3 w = H(p + int2(-1, 0)), e = H(p + int2(1, 0));
     float3 mn = min(c, min(min(n, s), min(w, e))), mx = max(c, max(max(n, s), max(w, e)));
     float3 k = -.2 * sharp * sqrt(saturate(min(mn, 1 - mx) / max(mx, 1e-4)));
     return float4(saturate((c + (n + s + w + e) * k) / (1 + 4 * k)), 1);
