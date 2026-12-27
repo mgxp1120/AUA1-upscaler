@@ -1,29 +1,30 @@
-# AUA1 — evolução da inferência adaptativa
+# AUA1 — notas de implementação e validação
 
-Este pacote atualiza o código-fonte do AUA1 sem alterar os pesos da rede nem a configuração existente do GitHub Actions.
+## Sincronização e apresentação
 
-## Alterações
+A captura agora é retirada da fila do Windows Graphics Capture primeiro. Quando o VSync do AUA1 está marcado, a espera no `GetFrameLatencyWaitableObject` ocorre depois que há um frame (ou atualização visual) pronto e antes de iniciar os comandos GPU daquele frame. A espera usa `MsgWaitForMultipleObjects` com timeout curto e retorno ao loop de mensagens, sem bloquear indefinidamente a interface. Não há uma segunda espera imediatamente antes de `Present`. Isso evita bloquear a aquisição da captura atrás da fila de apresentação e segue a ordem recomendada para swap chains com frame-latency waitable object.
 
-- Mantém o caminho direto pelo pixel shader quando IA e Temporal estão desligados, evitando o dispatch de composição em resolução de saída.
-- Mantém alocação sob demanda dos buffers de IA, movimento e histórico.
-- Adiciona controle em tempo real de intensidade neural (65%, 85%, 100%).
-- Adiciona proteção HUD/texto, ligada por padrão, baseada em contraste local, orientação de borda, atividade e saturação. É uma heurística leve, não um detector semântico.
-- Modula o resíduo neural por atividade de textura e reduz sua influência em traços finos e pixels muito saturados.
-- Com Temporal ativo, compara luminância atual e anterior após compensação de movimento por bloco 8×8; usa essa estabilidade para decidir quanto histórico pode ser reutilizado.
-- Mantém o sampler linear/clamp explícito e os limites dos shaders compute.
-- Expande o constant buffer para transportar intensidade neural e flags de composição, alinhado em 48 bytes.
-- Permite retreinar o modelo Alta com capturas próprias em `training_data/hr` (opt-in; os pesos incluídos não foram modificados).
+No modo sem VSync, o aplicativo não aguarda o objeto de latência. O tearing só é habilitado quando `IDXGIFactory5::CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING)` confirma suporte, e a flag de apresentação só é passada com `SyncInterval == 0`.
 
-## Instalação
+A taxa de atualização é consultada pela configuração ativa de displays do Windows (`QueryDisplayConfig`), preservando valores fracionários quando disponíveis, com fallback para `EnumDisplaySettingsW`. O cálculo dos FPS usa `QueryPerformanceCounter`. O mapa de movimento armazena deslocamento, confiança fotométrica e erro por bloco; a composição reprojeta o histórico e o valida em YCoCg antes de misturá-lo. O histórico em RGBA16F reduz a quantização entre frames. Os contadores exibem separadamente frames retirados da captura, frames processados, chamadas `Present` bem-sucedidas e frames descartados/substituídos para manter a latência baixa (submissões à swap chain, não scanout físico). Consultas `D3D11_QUERY_TIMESTAMP` com `D3D11_QUERY_TIMESTAMP_DISJOINT` medem, sem bloquear, cópia, movimento, inferência, composição e desenho do overlay. O estágio Captura mede a cópia de textura, não a espera WGC; o estágio Desenho termina antes de `Present`. Nenhum deles mede scanout ou latência ponta a ponta.
 
-Este é um pacote completo do repositório, exceto a pasta `.github`. Extraia na raiz do clone existente e aceite substituir os arquivos correspondentes. Preserve o `.github/workflows/build.yml` já presente no repositório.
+## Interface e preferências
 
-## Limites técnicos
+A interface Win32 mantém as dependências existentes e adiciona tema escuro/claro. As preferências de resolução, nitidez, IA, contador, Temporal, VSync e tema são persistidas em `%LOCALAPPDATA%\\AUA1\\settings.ini`.
 
-Não foi adicionado classificador semântico treinado para reconhecer cada HUD/mira/texto/terreno/vegetação. A proteção atual usa características espaciais e estabilidade temporal baratas, apropriadas para preservar detalhes finos, mas não identifica a semântica de um objeto. Também não há motion vectors do motor do jogo.
+## Treinamento
 
-Os pesos foram preservados porque o ZIP original não contém capturas de jogos nem validação objetiva que sustente um retreino melhor. O novo caminho de treinamento aceita capturas HR próprias para um retreino posterior e controlado.
+`tools/train_game_dataset.py` treina apenas a arquitetura residual Leve já consumida pelos shaders existentes. As imagens de referência são reduzidas 2× usando média de área. Quando há múltiplas pastas de captura, treino e validação são separados por pasta inteira para reduzir vazamento de frames correlacionados; em datasets planos, a separação continua sendo por arquivo. O script exporta um HLSL candidato e um relatório JSON. Os pesos oficiais são preservados.
 
-## Validação
+O modelo continua sendo de luminância. Heurísticas de borda do shader são proteções locais; não devem ser descritas como detecção semântica de objetos ou de HUD. A nova etapa temporal é inspirada em princípios gerais de upscalers temporais modernos, mas utiliza fluxo óptico aproximado a partir da imagem final, não vetores/depth fornecidos pelo motor do jogo.
 
-Os scripts Python podem ser verificados localmente; o build nativo depende de MSVC, Windows SDK e FXC no Windows. O runner GitHub Actions do repositório compilou a versão recebida, mas as alterações deste pacote ainda precisam passar pelo workflow Windows. Não foram executados benchmarks de FPS ou comparações visuais num PC de jogo neste ambiente.
+## O que não foi validado
+
+Não foram retreinados os pesos oficiais, não foi fornecido dataset real de jogos e não foram executados benchmarks em uma RX 560 ou outra GPU. A compilação C++/HLSL depende do runner Windows com MSVC, Windows SDK e FXC. A estabilidade visual, a cadência de apresentação e o custo de GPU ainda precisam ser verificados com jogos reais. O build Windows/FXC não foi executado neste ambiente Linux; a alteração da composição temporal e a consulta fracionária do refresh precisam passar pelo workflow Windows antes de serem consideradas integradas em uma release.
+
+## Referências de arquitetura
+
+A revisão adota princípios gerais observáveis em upscalers temporais modernos — histórico reprojetado, avaliação de confiança e rejeição de amostras divergentes — sem copiar modelos proprietários. O DLSS 4.5 documenta uma arquitetura transformer de segunda geração e maior contexto temporal. O FSR Upscaling 4.1.2 documenta uma integração ML baseada em HLSL CS 6.6 para DirectX 12 ou SPIR-V 1.5 para Vulkan, com vetores de movimento fornecidos pela aplicação e distribuição assinada. A base AUA1 continua em D3D11 / SM5 por compatibilidade; por isso, o fluxo de movimento é estimado na imagem capturada e tem limitações diferentes das integrações nativas.
+
+- NVIDIA: https://developer.nvidia.com/blog/nvidia-dlss-4-5-delivers-super-resolution-upgrades-and-new-dynamic-multi-frame-generation/
+- AMD GPUOpen: https://gpuopen.com/manuals/fsr_sdk/techniques/super-resolution-ml/

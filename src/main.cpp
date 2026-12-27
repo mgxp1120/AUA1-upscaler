@@ -2,7 +2,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi1_3.h>
+#include <dxgi1_5.h>
 #include <dwmapi.h>
 #include <magnification.h>
 #include <winrt/Windows.Foundation.h>
@@ -13,11 +13,14 @@
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstddef>
 #include <cwchar>
 #include <initializer_list>
 #include <utility>
 #include <vector>
+#include <string>
 #include "cs_motion.h"
 #include "cs_conv1.h"
 #include "cs_conv2.h"
@@ -35,24 +38,129 @@ namespace wdx = winrt::Windows::Graphics::DirectX;
 constexpr auto FMT = wdx::DirectXPixelFormat::B8G8R8A8UIntNormalized;
 
 struct Tex { com_ptr<ID3D11Texture2D> t; com_ptr<ID3D11ShaderResourceView> s; com_ptr<ID3D11UnorderedAccessView> u; };
-// Mirrors the 3-register HLSL cbuffer layout (48 bytes, 16-byte aligned).
-struct CB {
-    UINT src[2], dst[2];
-    float sharp, aiStrength;
-    UINT flags;
-    float pad0;
-    float off[2], pad1[2];
+struct CB { UINT src[2], dst[2]; float sharp; UINT flags; float off[2]; };
+static_assert(sizeof(CB) == 32, "HLSL constant-buffer layout must remain 32 bytes");
+
+enum class GpuStage : size_t { Capture, Motion, Neural, Composite, OverlayDraw, Count };
+
+class GpuProfiler {
+    struct Slot {
+        com_ptr<ID3D11Query> disjoint;
+        std::array<com_ptr<ID3D11Query>, 10> timestamps;
+        std::array<bool, 5> used{};
+        bool pending{};
+    };
+    std::array<Slot, 4> slots_{};
+    std::array<double, 5> milliseconds_{};
+    size_t next_{};
+    Slot* active_{};
+public:
+    void initialize(ID3D11Device* device) {
+        D3D11_QUERY_DESC disjointDesc{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+        D3D11_QUERY_DESC timestampDesc{D3D11_QUERY_TIMESTAMP, 0};
+        for (auto& slot : slots_) {
+            check_hresult(device->CreateQuery(&disjointDesc, slot.disjoint.put()));
+            for (auto& query : slot.timestamps)
+                check_hresult(device->CreateQuery(&timestampDesc, query.put()));
+        }
+    }
+
+    bool active() const { return active_ != nullptr; }
+
+    void beginFrame(ID3D11DeviceContext* context) {
+        poll(context);
+        if (active_ || slots_[next_].pending) return;
+        auto& slot = slots_[next_];
+        slot.used.fill(false);
+        context->Begin(slot.disjoint.get());
+        active_ = &slot;
+    }
+
+    void beginStage(ID3D11DeviceContext* context, GpuStage stage) {
+        if (!active_) return;
+        const size_t index = static_cast<size_t>(stage);
+        context->End(active_->timestamps[index * 2].get());
+    }
+
+    void endStage(ID3D11DeviceContext* context, GpuStage stage) {
+        if (!active_) return;
+        const size_t index = static_cast<size_t>(stage);
+        context->End(active_->timestamps[index * 2 + 1].get());
+        active_->used[index] = true;
+    }
+
+    void endFrame(ID3D11DeviceContext* context) {
+        if (!active_) return;
+        context->End(active_->disjoint.get());
+        active_->pending = true;
+        active_ = nullptr;
+        next_ = (next_ + 1) % slots_.size();
+    }
+
+    void poll(ID3D11DeviceContext* context) {
+        if (!context) return;
+        for (auto& slot : slots_) {
+            if (!slot.pending) continue;
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint{};
+            HRESULT result = context->GetData(slot.disjoint.get(), &disjoint, sizeof disjoint,
+                D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            if (result == S_FALSE) continue;
+            if (FAILED(result) || disjoint.Disjoint || !disjoint.Frequency) {
+                milliseconds_.fill(0.0);
+                slot.pending = false;
+                continue;
+            }
+            std::array<UINT64, 10> values{};
+            bool ready = true;
+            bool failed = false;
+            for (size_t stage = 0; stage < slot.used.size(); ++stage) {
+                if (!slot.used[stage]) continue;
+                for (size_t edge = 0; edge < 2; ++edge) {
+                    const size_t queryIndex = stage * 2 + edge;
+                    result = context->GetData(slot.timestamps[queryIndex].get(), &values[queryIndex],
+                        sizeof(UINT64), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                    if (result == S_FALSE) ready = false;
+                    else if (FAILED(result)) { ready = false; failed = true; }
+                }
+            }
+            if (!ready && !failed) continue;
+            for (size_t stage = 0; stage < slot.used.size(); ++stage) {
+                if (!slot.used[stage] || failed) {
+                    milliseconds_[stage] = 0.0;
+                    continue;
+                }
+                const UINT64 start = values[stage * 2];
+                const UINT64 end = values[stage * 2 + 1];
+                milliseconds_[stage] = end >= start
+                    ? (double(end - start) * 1000.0 / double(disjoint.Frequency)) : 0.0;
+            }
+            slot.pending = false;
+        }
+    }
+
+    double milliseconds(GpuStage stage) const {
+        return milliseconds_[static_cast<size_t>(stage)];
+    }
+
+    void abandon(ID3D11DeviceContext* context) {
+        if (active_ && context) endFrame(context);
+        else active_ = nullptr;
+    }
 };
-static_assert(sizeof(CB) == 48, "CB must match the 3-register HLSL constant buffer");
 
 HWND ui, list, sharpBox, aiBox, tmpBox, startBtn, status, game, overlay;
 std::vector<HWND> windows;
-HWND resBox, fpsBox, vsBox, aiStrengthBox, hudProtectBox;
+HWND resBox, fpsBox, vsBox, themeBox;
 com_ptr<ID3D11ComputeShader> h1, h2, h3;
 RECT orig;
-bool resized, dirty;
-int shown, hudW, hudH;
+bool resized, dirty, tearingSupported;
+double monitorRefreshHz;
+int captures, processedFrames, shown, droppedFrames, hudW, hudH;
 HANDLE frameEvent, vsync;
+HBRUSH uiBrush;
+bool darkTheme = true;
+std::wstring settingsFile;
+GpuProfiler gpuProfiler;
 com_ptr<ID3D11Device> dev;
 com_ptr<ID3D11DeviceContext> ctx;
 com_ptr<IDXGISwapChain2> chain;
@@ -66,14 +174,15 @@ com_ptr<ID3D11SamplerState> sampler;
 wdx::Direct3D11::IDirect3DDevice rtDev{nullptr};
 cap::Direct3D11CaptureFramePool pool{nullptr};
 cap::GraphicsCaptureSession session{nullptr};
+cap::Direct3D11CaptureFrame pendingFrame{nullptr};
 winrt::Windows::Graphics::SizeInt32 poolSize;
 Tex cur, prev, mv, f0, f1, res, hist[2], icon, fa, fb, hud;
-int W, H, DW, DH, VX, VY, frames, hi;
-bool captureHistoryReady, historyValid, ready, hidden;
+int W, H, DW, DH, VX, VY, hi;
+bool captureHistoryReady, historyValid, hidden, outputInvalid{true};
 RECT mon, client;
 HCURSOR lastCursor;
 POINT lastPos, hot;
-ULONGLONG tick0;
+LARGE_INTEGER tick0{}, qpcFrequency{};
 
 Tex make(int w, int h, DXGI_FORMAT f, bool uav = true, const void* init = nullptr, int slices = 1) {
     Tex r;
@@ -110,8 +219,8 @@ void ensureTargets(int ai, bool needMotion, bool needComposite) {
     if (!needMotion) mv = Tex{};
     if (!needComposite) { hist[0] = Tex{}; hist[1] = Tex{}; }
     if (!needComposite) return;
-    if (!hist[0].t) hist[0] = make(DW, DH, DXGI_FORMAT_R8G8B8A8_UNORM);
-    if (!hist[1].t) hist[1] = make(DW, DH, DXGI_FORMAT_R8G8B8A8_UNORM);
+    if (!hist[0].t) hist[0] = make(DW, DH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    if (!hist[1].t) hist[1] = make(DW, DH, DXGI_FORMAT_R16G16B16A16_FLOAT);
     if (ai > 0 && !res.t) res = make(W * 2, H * 2, DXGI_FORMAT_R16_FLOAT);
     if (ai == 1) {
         if (!f0.t) f0 = make(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -122,7 +231,7 @@ void ensureTargets(int ai, bool needMotion, bool needComposite) {
         if (!fb.t) fb = make(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, true, nullptr, 4);
     }
     if (needMotion && !mv.t)
-        mv = make((W + 7) / 8, (H + 7) / 8, DXGI_FORMAT_R16G16_FLOAT);
+        mv = make((W + 7) / 8, (H + 7) / 8, DXGI_FORMAT_R16G16B16A16_FLOAT);
 }
 
 void run(ID3D11ComputeShader* cs, std::initializer_list<ID3D11ShaderResourceView*> in,
@@ -139,6 +248,96 @@ void run(ID3D11ComputeShader* cs, std::initializer_list<ID3D11ShaderResourceView
 }
 
 int sel(HWND c) { return int(SendMessageW(c, CB_GETCURSEL, 0, 0)); }
+
+void initSettingsPath() {
+    wchar_t local[MAX_PATH]{};
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+    if (!n || n >= MAX_PATH) return;
+    std::wstring folder = local;
+    folder += L"\\AUA1";
+    CreateDirectoryW(folder.c_str(), nullptr);
+    settingsFile = folder + L"\\settings.ini";
+}
+
+void saveSettings() {
+    if (settingsFile.empty() || !sharpBox) return;
+    auto write = [&](PCWSTR key, int value) {
+        wchar_t v[16];
+        swprintf_s(v, L"%d", value);
+        WritePrivateProfileStringW(L"Settings", key, v, settingsFile.c_str());
+    };
+    write(L"Sharpness", std::max(0, sel(sharpBox)));
+    write(L"Resolution", std::max(0, sel(resBox)));
+    write(L"AI", std::max(0, sel(aiBox)));
+    write(L"FPS", std::max(0, sel(fpsBox)));
+    write(L"Temporal", IsDlgButtonChecked(ui, 4) == BST_CHECKED);
+    write(L"VSync", IsDlgButtonChecked(ui, 5) == BST_CHECKED);
+    write(L"DarkTheme", darkTheme ? 1 : 0);
+}
+
+void loadSettings() {
+    if (settingsFile.empty()) return;
+    auto pick = [&](HWND control, PCWSTR key, int fallback, int count) {
+        int value = GetPrivateProfileIntW(L"Settings", key, fallback, settingsFile.c_str());
+        if (value < 0 || value >= count) value = fallback;
+        SendMessageW(control, CB_SETCURSEL, value, 0);
+    };
+    pick(sharpBox, L"Sharpness", 2, 5);
+    pick(resBox, L"Resolution", 1, 4);
+    pick(aiBox, L"AI", 1, 3);
+    pick(fpsBox, L"FPS", 1, 3);
+    CheckDlgButton(ui, 4, GetPrivateProfileIntW(L"Settings", L"Temporal", 0, settingsFile.c_str()) ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(ui, 5, GetPrivateProfileIntW(L"Settings", L"VSync", 1, settingsFile.c_str()) ? BST_CHECKED : BST_UNCHECKED);
+    darkTheme = GetPrivateProfileIntW(L"Settings", L"DarkTheme", 1, settingsFile.c_str()) != 0;
+    SendMessageW(themeBox, CB_SETCURSEL, darkTheme ? 0 : 1, 0);
+}
+
+void applyTheme() {
+    if (uiBrush) DeleteObject(uiBrush);
+    const COLORREF bg = darkTheme ? RGB(25, 28, 34) : RGB(245, 246, 248);
+    uiBrush = CreateSolidBrush(bg);
+    if (ui) {
+        SetClassLongPtrW(ui, GCLP_HBRBACKGROUND, reinterpret_cast<LONG_PTR>(uiBrush));
+        BOOL dark = darkTheme ? TRUE : FALSE;
+        constexpr DWORD DWMWA_USE_IMMERSIVE_DARK_MODE_VALUE = 20;
+        if (FAILED(DwmSetWindowAttribute(ui, DWMWA_USE_IMMERSIVE_DARK_MODE_VALUE, &dark, sizeof dark))) {
+            constexpr DWORD DWMWA_USE_IMMERSIVE_DARK_MODE_OLD_VALUE = 19;
+            DwmSetWindowAttribute(ui, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD_VALUE, &dark, sizeof dark);
+        }
+        InvalidateRect(ui, nullptr, TRUE);
+        EnumChildWindows(ui, [](HWND child, LPARAM) -> BOOL {
+            InvalidateRect(child, nullptr, TRUE);
+            return TRUE;
+        }, 0);
+    }
+}
+
+double queryMonitorRefreshRate(PCWSTR gdiDeviceName) {
+    UINT32 pathCount = 0, modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS)
+        return 0.0;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(),
+            &modeCount, modes.data(), nullptr) != ERROR_SUCCESS)
+        return 0.0;
+
+    for (UINT32 i = 0; i < pathCount; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = sizeof(source);
+        source.header.adapterId = paths[i].sourceInfo.adapterId;
+        source.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS)
+            continue;
+        if (_wcsicmp(source.viewGdiDeviceName, gdiDeviceName) != 0)
+            continue;
+        const auto rate = paths[i].targetInfo.refreshRate;
+        if (rate.Numerator && rate.Denominator)
+            return double(rate.Numerator) / double(rate.Denominator);
+    }
+    return 0.0;
+}
 
 void fitGame(int mode) {
     if (mode <= 0) return;
@@ -162,13 +361,17 @@ void stop() {
     if (session) session.Close();
     if (pool) pool.Close();
     session = nullptr; pool = nullptr;
+    pendingFrame = nullptr;
     ClipCursor(nullptr);
     MagShowSystemCursor(TRUE);
     if (overlay) DestroyWindow(overlay);
     overlay = nullptr; rtv = nullptr; chain = nullptr;
     if (vsync) CloseHandle(vsync);
     vsync = nullptr;
-    if (ctx) { ctx->ClearState(); ctx->Flush(); }
+    if (ctx) {
+        gpuProfiler.abandon(ctx.get());
+        ctx->ClearState(); ctx->Flush();
+    }
     SetWindowTextW(startBtn, L"Iniciar");
 }
 
@@ -206,15 +409,23 @@ void start() {
         sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
         sd.MinLOD = 0.0f; sd.MaxLOD = 3.402823466e+38F;
         check_hresult(dev->CreateSamplerState(&sd, sampler.put()));
+        gpuProfiler.initialize(dev.get());
 
         com_ptr<::IInspectable> insp;
         check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dev.as<IDXGIDevice>().get(), insp.put()));
         rtDev = insp.as<wdx::Direct3D11::IDirect3DDevice>();
     }
     ShowWindow(game, SW_RESTORE);
-    MONITORINFO mi{sizeof mi};
-    GetMonitorInfoW(MonitorFromWindow(game, MONITOR_DEFAULTTONEAREST), &mi);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof mi;
+    GetMonitorInfoW(MonitorFromWindow(game, MONITOR_DEFAULTTONEAREST), reinterpret_cast<MONITORINFO*>(&mi));
     mon = mi.rcMonitor;
+    DEVMODEW displayMode{};
+    displayMode.dmSize = sizeof displayMode;
+    const double legacyRefresh = EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &displayMode)
+        ? double(displayMode.dmDisplayFrequency) : 0.0;
+    monitorRefreshHz = queryMonitorRefreshRate(mi.szDevice);
+    if (monitorRefreshHz <= 0.0) monitorRefreshHz = legacyRefresh;
     fitGame(sel(resBox));
     const int mw = mon.right - mon.left, mh = mon.bottom - mon.top;
     overlay = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -225,14 +436,25 @@ void start() {
     check_hresult(dev.as<IDXGIDevice>()->GetAdapter(ad.put()));
     com_ptr<IDXGIFactory2> fac;
     check_hresult(ad->GetParent(IID_PPV_ARGS(fac.put())));
+    tearingSupported = false;
+    com_ptr<IDXGIFactory5> fac5;
+    if (SUCCEEDED(fac->QueryInterface(IID_PPV_ARGS(fac5.put())))) {
+        BOOL allowTearing = FALSE;
+        if (SUCCEEDED(fac5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                &allowTearing, sizeof allowTearing)))
+            tearingSupported = allowTearing == TRUE;
+    }
+    UINT swapFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    if (tearingSupported) swapFlags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     DXGI_SWAP_CHAIN_DESC1 sc{UINT(mw), UINT(mh), DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, {1, 0},
         DXGI_USAGE_RENDER_TARGET_OUTPUT, 2, DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-        DXGI_ALPHA_MODE_IGNORE, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+        DXGI_ALPHA_MODE_IGNORE, swapFlags};
     com_ptr<IDXGISwapChain1> s1;
     check_hresult(fac->CreateSwapChainForHwnd(dev.get(), overlay, &sc, nullptr, nullptr, s1.put()));
     chain = s1.as<IDXGISwapChain2>();
-    chain->SetMaximumFrameLatency(1);
+    check_hresult(chain->SetMaximumFrameLatency(1));
     vsync = chain->GetFrameLatencyWaitableObject();
+    if (!vsync) check_hresult(E_FAIL);
     com_ptr<ID3D11Texture2D> back;
     check_hresult(chain->GetBuffer(0, IID_PPV_ARGS(back.put())));
     check_hresult(dev->CreateRenderTargetView(back.get(), nullptr, rtv.put()));
@@ -247,10 +469,13 @@ void start() {
     session.IsCursorCaptureEnabled(false);
     try { session.IsBorderRequired(false); } catch (...) {}
     try { session.MinUpdateInterval(std::chrono::milliseconds(1)); } catch (...) {}
+    pendingFrame = nullptr;
     session.StartCapture();
-    W = H = frames = shown = 0; ready = hidden = false;
+    W = H = captures = processedFrames = shown = droppedFrames = 0;
+    outputInvalid = true;
+    hidden = false;
     captureHistoryReady = historyValid = false;
-    lastCursor = nullptr; tick0 = GetTickCount64();
+    lastCursor = nullptr; QueryPerformanceCounter(&tick0);
     SetWindowTextW(startBtn, L"Parar (Ctrl+Alt+S)");
     SetForegroundWindow(game);
 }
@@ -283,12 +508,12 @@ void loadCursor(HCURSOR c) {
     SelectObject(dc, old); DeleteObject(bm); DeleteDC(dc);
 }
 
-void process(cap::Direct3D11CaptureFrame const& frame) {
+bool process(cap::Direct3D11CaptureFrame const& frame) {
     const auto size = frame.ContentSize();
     if (size.Width != poolSize.Width || size.Height != poolSize.Height) {
         poolSize = size;
         pool.Recreate(rtDev, FMT, 2, size);
-        return;
+        return false;
     }
     com_ptr<ID3D11Texture2D> tex;
     auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
@@ -298,8 +523,12 @@ void process(cap::Direct3D11CaptureFrame const& frame) {
     const int x = std::max(0L, client.left - wr.left), y = std::max(0L, client.top - wr.top);
     const int w = std::min<int>(client.right - client.left, int(d.Width) - x);
     const int h = std::min<int>(client.bottom - client.top, int(d.Height) - y);
-    if (w < 16 || h < 16) return;
+    if (w < 16 || h < 16) {
+        outputInvalid = true;
+        return false;
+    }
     if (w != W || h != H) resize(w, h);
+    outputInvalid = false;
 
     const int ai = sel(aiBox);
     const bool temporalEnabled = IsDlgButtonChecked(ui, 4) == BST_CHECKED;
@@ -311,30 +540,31 @@ void process(cap::Direct3D11CaptureFrame const& frame) {
     }
     const bool useHistory = temporalEnabled && captureHistoryReady && historyValid;
     if (useHistory) std::swap(cur, prev);
+    gpuProfiler.beginFrame(ctx.get());
     D3D11_BOX box{UINT(x), UINT(y), 0, UINT(x + w), UINT(y + h), 1};
+    gpuProfiler.beginStage(ctx.get(), GpuStage::Capture);
     ctx->CopySubresourceRegion(cur.t.get(), 0, 0, 0, 0, tex.get(), 0, &box);
+    gpuProfiler.endStage(ctx.get(), GpuStage::Capture);
 
     const bool needComposite = ai > 0 || temporalEnabled;
     ensureTargets(ai, useHistory, needComposite);
 
-    constexpr float strengths[]{0.65f, 0.85f, 1.0f};
-    const int strengthIndex = std::clamp(sel(aiStrengthBox), 0, 2);
-    const float aiStrength = strengths[strengthIndex];
-    const bool protectHud = IsDlgButtonChecked(ui, 6) == BST_CHECKED;
-    const UINT shaderFlags = UINT(ai > 0) | (useHistory ? 2u : 0u) |
-        (!needComposite ? 4u : 0u) | (protectHud ? 8u : 0u);
     CB cb{{UINT(W), UINT(H)}, {UINT(DW), UINT(DH)},
         float(SendMessageW(sharpBox, CB_GETCURSEL, 0, 0)) / 4.f,
-        aiStrength, shaderFlags, 0.f,
-        {float(VX), float(VY)}, {0.f, 0.f}};
+        UINT(ai > 0) | (useHistory ? 2u : 0u) | (!needComposite ? 4u : 0u),
+        {float(VX), float(VY)}};
     ctx->UpdateSubresource(cbuf.get(), 0, nullptr, &cb, 0, 0);
     ID3D11Buffer* b = cbuf.get();
     ctx->CSSetConstantBuffers(0, 1, &b);
     ID3D11SamplerState* ss = sampler.get();
     ctx->CSSetSamplers(0, 1, &ss);
 
-    if (useHistory)
+    if (useHistory) {
+        gpuProfiler.beginStage(ctx.get(), GpuStage::Motion);
         run(motion.get(), {cur.s.get(), prev.s.get()}, mv.u.get(), nullptr, (W + 7) / 8, (H + 7) / 8);
+        gpuProfiler.endStage(ctx.get(), GpuStage::Motion);
+    }
+    if (ai > 0) gpuProfiler.beginStage(ctx.get(), GpuStage::Neural);
     if (ai == 2) {
         run(h1.get(), {cur.s.get()}, fa.u.get(), nullptr, W, H);
         run(h2.get(), {nullptr, nullptr, fa.s.get()}, fb.u.get(), nullptr, W, H);
@@ -343,23 +573,28 @@ void process(cap::Direct3D11CaptureFrame const& frame) {
         run(conv1.get(), {cur.s.get()}, f0.u.get(), f1.u.get(), W, H);
         run(conv2.get(), {nullptr, nullptr, f0.s.get(), f1.s.get()}, res.u.get(), nullptr, W, H);
     }
+    if (ai > 0) gpuProfiler.endStage(ctx.get(), GpuStage::Neural);
 
     // Critical fast path: no neural or temporal compute pass when both are off.
     // The final pixel shader samples the captured image directly at display size.
     if (needComposite) {
+        gpuProfiler.beginStage(ctx.get(), GpuStage::Composite);
         hi ^= 1;
-        run(temporal.get(), {cur.s.get(), useHistory ? prev.s.get() : nullptr, nullptr, nullptr,
-            res.s.get(), mv.s.get(), hist[hi ^ 1].s.get()},
+        run(temporal.get(), {cur.s.get(), nullptr, nullptr, nullptr, res.s.get(), mv.s.get(), hist[hi ^ 1].s.get()},
             hist[hi].u.get(), nullptr, DW, DH);
+        gpuProfiler.endStage(ctx.get(), GpuStage::Composite);
         historyValid = true;
     } else {
         historyValid = false;
     }
     captureHistoryReady = temporalEnabled;
-    frames++;
+    processedFrames++;
+    return true;
 }
 
 void present(bool cursorOn) {
+    if (!gpuProfiler.active()) gpuProfiler.beginFrame(ctx.get());
+    gpuProfiler.beginStage(ctx.get(), GpuStage::OverlayDraw);
     const float black[4]{0, 0, 0, 1};
     ID3D11RenderTargetView* r = rtv.get();
     ID3D11Buffer* b = cbuf.get();
@@ -401,7 +636,12 @@ void present(bool cursorOn) {
     ctx->PSSetShaderResources(7, 1, &none);
     ctx->OMSetBlendState(nullptr, nullptr, ~0u);
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
-    check_hresult(chain->Present(IsDlgButtonChecked(ui, 5) ? 1 : 0, 0));
+    gpuProfiler.endStage(ctx.get(), GpuStage::OverlayDraw);
+    const bool syncToVBlank = IsDlgButtonChecked(ui, 5) == BST_CHECKED;
+    const UINT presentFlags = (!syncToVBlank && tearingSupported)
+        ? DXGI_PRESENT_ALLOW_TEARING : 0;
+    check_hresult(chain->Present(syncToVBlank ? 1 : 0, presentFlags));
+    gpuProfiler.endFrame(ctx.get());
     shown++;
 }
 
@@ -431,48 +671,110 @@ void drawHud(const wchar_t* text) {
     DeleteObject(bm); DeleteObject(font); DeleteDC(dc);
 }
 
+void collectNewestFrame(cap::Direct3D11CaptureFrame& newest) {
+    while (auto frame = pool.TryGetNextFrame()) {
+        if (newest) ++droppedFrames; // Keep latency low: older queued frames are superseded.
+        newest = frame;
+        ++captures;
+    }
+}
+
 void tick() {
+    gpuProfiler.poll(ctx.get());
     if (!IsWindow(game)) return stop();
     if (GetForegroundWindow() != game || IsIconic(game)) {
-        if (!hidden) { ShowWindow(overlay, SW_HIDE); ClipCursor(nullptr); MagShowSystemCursor(TRUE); hidden = true; captureHistoryReady = false; historyValid = false; }
-        while (pool.TryGetNextFrame()) {}
+        if (!hidden) {
+            ShowWindow(overlay, SW_HIDE);
+            ClipCursor(nullptr);
+            MagShowSystemCursor(TRUE);
+            hidden = true;
+            captureHistoryReady = false;
+            historyValid = false;
+            outputInvalid = true;
+            pendingFrame = nullptr; // never replay a frame captured before focus loss
+        }
+        while (pool.TryGetNextFrame()) {} // Drain hidden-window frames without polluting active FPS statistics.
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
         return;
     }
     if (hidden || !IsWindowVisible(overlay)) { ShowWindow(overlay, SW_SHOWNA); hidden = false; }
     GetClientRect(game, &client);
     MapWindowPoints(game, nullptr, (POINT*)&client, 2);
-    if (!ready) ready = WaitForSingleObject(vsync, 100) == WAIT_OBJECT_0;
-    if (!ready) return;
+    if (W && (client.right - client.left != W || client.bottom - client.top != H))
+        outputInvalid = true;
+    // First wait for capture readiness and collect the newest WGC frame. The DXGI
+    // latency handle is then waited before any GPU copy/compute/draw work begins.
     WaitForSingleObject(frameEvent, 4);
-    cap::Direct3D11CaptureFrame frame{nullptr};
-    while (auto f = pool.TryGetNextFrame()) frame = f;
+    cap::Direct3D11CaptureFrame frame = pendingFrame;
+    pendingFrame = nullptr;
+    collectNewestFrame(frame);
 
     CURSORINFO ci{sizeof ci};
     GetCursorInfo(&ci);
     const bool on = ci.flags & CURSOR_SHOWING;
-    const bool moved = ci.ptScreenPos.x != lastPos.x || ci.ptScreenPos.y != lastPos.y || (on ? ci.hCursor : nullptr) != lastCursor;
+    const bool cursorChanged = (on ? ci.hCursor : nullptr) != lastCursor;
+    const bool moved = ci.ptScreenPos.x != lastPos.x || ci.ptScreenPos.y != lastPos.y || cursorChanged;
     ClipCursor(&client);
     MagShowSystemCursor(FALSE);
-    lastPos = ci.ptScreenPos;
-    if (on && ci.hCursor != lastCursor) loadCursor(ci.hCursor);
-    lastCursor = on ? ci.hCursor : nullptr;
-    if (frame) process(frame);
-    if (W && (frame || moved || dirty)) { present(on); ready = dirty = false; }
 
-    const ULONGLONG ms = GetTickCount64() - tick0;
-    if (ms >= 500) {
-        const double game_fps = frames * 1000.0 / ms, screen_fps = shown * 1000.0 / ms;
+    if (frame || (W && (moved || dirty))) {
+        const bool syncToVBlank = IsDlgButtonChecked(ui, 5) == BST_CHECKED;
+        if (syncToVBlank && vsync) {
+            // DXGI recommends waiting before starting rendering for this frame.
+            // Capture is already ready, so this avoids both a premature vblank wait
+            // and a second frame-latency wait at Present.
+            const DWORD waitResult = MsgWaitForMultipleObjects(1, &vsync, FALSE, 50, QS_ALLINPUT);
+            if (waitResult == WAIT_TIMEOUT || waitResult == WAIT_OBJECT_0 + 1) {
+                pendingFrame = frame;
+                dirty = true;
+                return;
+            }
+            if (waitResult == WAIT_FAILED) {
+                DWORD error = GetLastError();
+                if (!error) error = ERROR_GEN_FAILURE;
+                check_hresult(HRESULT_FROM_WIN32(error));
+            }
+        }
+        // A newer capture may have arrived while the swap chain was back-pressured.
+        collectNewestFrame(frame);
+        if (on && cursorChanged) loadCursor(ci.hCursor);
+        lastCursor = on ? ci.hCursor : nullptr;
+        lastPos = ci.ptScreenPos;
+        const bool outputReady = frame ? process(frame) : true;
+        if (frame && !outputReady) ++droppedFrames;
+        if (W && outputReady && !outputInvalid) {
+            present(on);
+            dirty = false;
+        }
+    }
+
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    const double elapsedMs = qpcFrequency.QuadPart > 0
+        ? double(now.QuadPart - tick0.QuadPart) * 1000.0 / double(qpcFrequency.QuadPart) : 0.0;
+    if (elapsedMs >= 500.0) {
+        const double captureFps = captures * 1000.0 / elapsedMs;
+        const double processFps = processedFrames * 1000.0 / elapsedMs;
+        const double displayFps = shown * 1000.0 / elapsedMs;
         const wchar_t* names[]{L"Desligada", L"Leve", L"Alta"};
-        wchar_t t[256];
-        swprintf_s(t, 256, L"Jogo %.0f FPS | Tela %.0f FPS | %.1f ms\n%dx%d -> %dx%d | IA %ls | VSync %ls",
-            game_fps, screen_fps, game_fps > 0 ? 1000 / game_fps : 0.0, W, H, DW, DH, names[sel(aiBox)],
-            IsDlgButtonChecked(ui, 5) ? L"ligado" : L"desligado");
+        wchar_t t[384];
+        swprintf_s(t, 384,
+            L"Captura %.0f | IA %.0f | Present %.0f FPS | descartados %d | Monitor %.2f Hz\n%dx%d -> %dx%d | IA %ls | VSync %ls%s\nGPU ms: cópia %.2f | fluxo %.2f | IA %.2f | temporal %.2f | desenho %.2f",
+            captureFps, processFps, displayFps, droppedFrames, monitorRefreshHz, W, H, DW, DH, names[sel(aiBox)],
+            IsDlgButtonChecked(ui, 5) ? L"ligado" : L"desligado",
+            (!IsDlgButtonChecked(ui, 5) && tearingSupported) ? L" | tearing" : L"",
+            gpuProfiler.milliseconds(GpuStage::Capture), gpuProfiler.milliseconds(GpuStage::Motion),
+            gpuProfiler.milliseconds(GpuStage::Neural), gpuProfiler.milliseconds(GpuStage::Composite),
+            gpuProfiler.milliseconds(GpuStage::OverlayDraw));
         SetWindowTextW(status, t);
-        if (sel(fpsBox) == 1) swprintf_s(t, 256, L"%.0f FPS", game_fps);
-        if (sel(fpsBox) > 0) drawHud(t);
-        dirty = true;
-        frames = shown = 0; tick0 = GetTickCount64();
+        if (sel(fpsBox) == 1)
+            swprintf_s(t, 384, L"Captura %.0f | IA %.0f | Present %.0f FPS", captureFps, processFps, displayFps);
+        if (sel(fpsBox) > 0) {
+            drawHud(t);
+            dirty = true; // refresh the optional FPS overlay only when enabled
+        }
+        captures = processedFrames = shown = droppedFrames = 0;
+        tick0 = now;
     }
 }
 
@@ -498,29 +800,48 @@ void toggle() {
 }
 
 LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
-    if (m == WM_DESTROY) { stop(); PostQuitMessage(0); }
+    if (m == WM_DESTROY) { saveSettings(); stop(); PostQuitMessage(0); }
     if (m == WM_COMMAND && LOWORD(w) == 1) refresh();
-    if (m == WM_COMMAND && LOWORD(w) == 2) toggle();
+    if (m == WM_COMMAND && LOWORD(w) == 2) { saveSettings(); toggle(); }
+    if (m == WM_COMMAND && HIWORD(w) == CBN_SELCHANGE && LOWORD(w) == 6) {
+        darkTheme = sel(themeBox) == 0;
+        applyTheme();
+        saveSettings();
+    }
+    if (m == WM_COMMAND && (LOWORD(w) == 4 || LOWORD(w) == 5) && HIWORD(w) == BN_CLICKED)
+        saveSettings();
     if (m == WM_HOTKEY && w == 1 && overlay) stop();
     if (m == WM_HOTKEY && w == 2) SendMessageW(aiBox, CB_SETCURSEL, (sel(aiBox) + 1) % 3, 0);
+    if (m == WM_CTLCOLORSTATIC || m == WM_CTLCOLORBTN || m == WM_CTLCOLORLISTBOX || m == WM_CTLCOLOREDIT) {
+        HDC dc = reinterpret_cast<HDC>(w);
+        const COLORREF bg = darkTheme ? RGB(25, 28, 34) : RGB(245, 246, 248);
+        const COLORREF fg = darkTheme ? RGB(232, 235, 240) : RGB(32, 36, 42);
+        SetTextColor(dc, fg);
+        SetBkColor(dc, bg);
+        SetBkMode(dc, OPAQUE);
+        return reinterpret_cast<LRESULT>(uiBrush);
+    }
     return DefWindowProcW(h, m, w, l);
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     winrt::init_apartment(winrt::apartment_type::single_threaded);
+    QueryPerformanceFrequency(&qpcFrequency);
     MagInitialize();
     frameEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    initSettingsPath();
+    uiBrush = CreateSolidBrush(RGB(25, 28, 34));
     WNDCLASSW wc{};
     wc.lpfnWndProc = proc; wc.hInstance = inst; wc.lpszClassName = L"AUA1";
-    wc.hbrBackground = HBRUSH(COLOR_BTNFACE + 1); wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = uiBrush; wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     RegisterClassW(&wc);
     wc.lpfnWndProc = DefWindowProcW; wc.lpszClassName = L"AUA1O";
     RegisterClassW(&wc);
     const int dpi = GetDpiForSystem();
     auto S = [&](int v) { return MulDiv(v, dpi, 96); };
     ui = CreateWindowExW(0, L"AUA1", L"AUA1 - AI Upscaling Anywhere 1", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, S(420), S(390), nullptr, nullptr, inst, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, S(440), S(420), nullptr, nullptr, inst, nullptr);
     HFONT font = CreateFontW(-S(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, L"Segoe UI");
     auto ctl = [&](PCWSTR cls, PCWSTR text, DWORD style, int x, int y, int w, int h, int id) {
         HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), ui, HMENU(INT_PTR(id)), inst, nullptr);
@@ -545,17 +866,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     fpsBox = combo(L"Contador:", 151, {L"Desligado", L"Só FPS", L"Detalhado"}, 1);
     tmpBox = ctl(L"BUTTON", L"Temporal (custa GPU)", BS_AUTOCHECKBOX, 105, 186, 145, 24, 4);
     vsBox = ctl(L"BUTTON", L"VSync", BS_AUTOCHECKBOX, 265, 186, 100, 24, 5);
-    ctl(L"STATIC", L"Detalhe IA:", 0, 12, 220, 88, 22, 0);
-    aiStrengthBox = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 105, 216, 125, 200, 0);
-    for (auto item : {L"Conservadora (65%)", L"Equilibrada (85%)", L"Intensa (100%)"})
-        SendMessageW(aiStrengthBox, CB_ADDSTRING, 0, LPARAM(item));
-    SendMessageW(aiStrengthBox, CB_SETCURSEL, 1, 0);
-    hudProtectBox = ctl(L"BUTTON", L"Proteger HUD/texto", BS_AUTOCHECKBOX, 242, 218, 148, 24, 6);
     CheckDlgButton(ui, 4, BST_UNCHECKED); // opt-in: avoids motion + temporal passes by default
     CheckDlgButton(ui, 5, BST_CHECKED);
-    CheckDlgButton(ui, 6, BST_CHECKED);
-    startBtn = ctl(L"BUTTON", L"Iniciar", 0, 12, 250, 378, 36, 2);
-    status = ctl(L"STATIC", L"Deixe o jogo em modo janela e clique em Iniciar.", 0, 12, 294, 378, 40, 0);
+    ctl(L"STATIC", L"Tema:", 0, 12, 222, 55, 22, 0);
+    themeBox = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 105, 218, 285, 120, 6);
+    SendMessageW(themeBox, CB_ADDSTRING, 0, LPARAM(L"Escuro"));
+    SendMessageW(themeBox, CB_ADDSTRING, 0, LPARAM(L"Claro"));
+    SendMessageW(themeBox, CB_SETCURSEL, 0, 0);
+    startBtn = ctl(L"BUTTON", L"Iniciar", 0, 12, 255, 398, 36, 2);
+    status = ctl(L"STATIC", L"Deixe o jogo em modo janela e clique em Iniciar.", 0, 12, 300, 398, 68, 0);
+    loadSettings();
+    applyTheme();
     RegisterHotKey(ui, 1, MOD_CONTROL | MOD_ALT, 'S');
     RegisterHotKey(ui, 2, MOD_CONTROL | MOD_ALT, 'A');
     refresh();
@@ -563,7 +884,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
     for (MSG msg{};;) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            if (msg.message == WM_QUIT) { MagUninitialize(); return 0; }
+            if (msg.message == WM_QUIT) {
+                MagUninitialize();
+                if (uiBrush) DeleteObject(uiBrush);
+                return 0;
+            }
             TranslateMessage(&msg); DispatchMessageW(&msg);
         }
         if (!overlay) { WaitMessage(); continue; }

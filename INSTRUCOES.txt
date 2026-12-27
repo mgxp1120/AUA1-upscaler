@@ -1,37 +1,28 @@
-AUA1 — pacote de evolução adaptativa
+AUA1 — pacote de evolução e validação
 
-CONTEÚDO
-Este ZIP contém o projeto completo necessário para substituir/atualizar o
-repositório, exceto a pasta .github (removida intencionalmente).
+COMPILAÇÃO
+1. Use Windows 10 2004+ com Visual Studio 2022, MSVC, Windows SDK (FXC) e CMake 3.20+.
+2. Na raiz do repositório, execute:
+     cmake -B out -A x64 -DCMAKE_BUILD_TYPE=Release
+     cmake --build out --config Release --parallel
+3. Ou envie o repositório ao GitHub e baixe o artefato AUA1 no workflow Actions/build.
 
-INSTALAÇÃO
-1. Faça backup do repositório atual.
-2. Extraia o conteúdo deste ZIP na raiz do repositório existente.
-3. Não remova o diretório .github já existente. Preserve o workflow
-   .github/workflows/build.yml.
-4. Faça commit/upload dos arquivos substituídos e adicionados.
-5. Abra Actions, confira o workflow build e baixe o artefato AUA1 quando
-   estiver com conclusão success.
+ALTERAÇÕES INCLUÍDAS
+- Espera pelo frame-latency waitable object após obter a captura e antes dos comandos GPU do frame, sem espera duplicada em Present.
+- Modo VSync desligado sem espera artificial de frame latency.
+- Tearing habilitado apenas quando suportado pelo DXGI e com SyncInterval zero.
+- Frequência nominal do monitor, contadores separados de captura/processamento/Present e consultas timestamp não bloqueantes para cópia, movimento, IA, composição e desenho.
+- Tema escuro/claro e persistência de configurações em %LOCALAPPDATA%\AUA1\settings.ini.
+- Busca mais robusta do FXC no CMake.
+- Ferramenta de treinamento offline tools/train_game_dataset.py para gerar candidato HLSL do modelo Leve a partir de screenshots.
 
-ALTERAÇÕES IMPLEMENTADAS
-- Controle de intensidade da IA: 65%, 85% e 100%.
-- Proteção HUD/texto ligada por padrão, por heurística de bordas finas,
-  orientação, atividade local e saturação.
-- Modulação da reconstrução neural pela atividade de textura, evitando
-  aplicar a mesma força em regiões planas, texturizadas e bordas finas.
-- Confiança temporal por pixel após compensação de movimento, comparando a
-  luminância do quadro atual e anterior antes de acumular histórico.
-- Constant buffer atualizado com layout HLSL/C++ alinhado em 48 bytes.
-- Retreino opcional do modelo Alta com capturas HR próprias em
-  training_data/hr (ver README.md).
-- Caminho rápido sem compute quando IA e Temporal estão desligados e
-  alocação de buffers sob demanda são preservados.
+PESOS
+- src/weights.hlsli e src/weights_hq.hlsli foram preservados.
+- O treinador novo grava pesos candidatos e relatório em artifacts/; ele não sobrescreve os pesos do aplicativo.
+- O modelo continua operando em luminância. Não foi implementada classificação semântica nem segmentação real de HUD/personagens/cenários.
 
-LIMITES IMPORTANTES
-A proteção HUD atual é heurística, não uma rede de classificação semântica.
-Não existe detector específico de mira, menu ou tipo de objeto neste pacote.
-Os pesos pré-treinados foram preservados; não havia dataset de jogos com
-referência HR nem validação objetiva que justificasse substituí-los.
-O ganho de FPS/qualidade depende da GPU e do jogo. Este ambiente não possui
-MSVC/Windows SDK/FXC nem executa o .exe; a compilação final deve ser confirmada
-pelo GitHub Actions e o desempenho medido no PC de destino.
+VALIDAÇÃO PENDENTE
+- Este ambiente não dispõe de MSVC, Windows SDK/FXC ou uma sessão DXGI real.
+- A compilação final precisa ser verificada no GitHub Actions Windows.
+- FPS, frame pacing, tearing, qualidade visual, temporal e VRAM precisam ser medidos no PC/jogo de destino.
+- Não foram declarados ganhos de FPS ou qualidade que não tenham sido medidos.

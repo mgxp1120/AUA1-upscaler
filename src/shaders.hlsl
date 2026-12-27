@@ -1,58 +1,85 @@
 // AUA1: capture -> edge-aware neural residual -> optional temporal blend -> final upscale
 #include "weights.hlsli"
 #include "weights_hq.hlsli"
-// Keep in sync with the 48-byte CB structure in main.cpp.
-cbuffer C : register(b0) {
-    uint2 src; uint2 outSize;
-    float sharp; float aiStrength; uint flags; float pad0;
-    float2 off; float2 pad1;
-};
+cbuffer C : register(b0) { uint2 src; uint2 outSize; float sharp; uint flags; float2 off; };
 Texture2D<float4> Cur : register(t0);
 Texture2D<float4> Prev : register(t1);
 Texture2D<float4> F0 : register(t2);
 Texture2D<float4> F1 : register(t3);
 Texture2D<float> Res : register(t4);
-Texture2D<float2> Mv : register(t5);
+Texture2D<float4> Mv : register(t5);
 Texture2D<float4> Hist : register(t6);
 Texture2D<float4> Icon : register(t7);
 SamplerState Lin : register(s0);
-RWTexture2D<float2> OutMv : register(u0);
+RWTexture2D<float4> OutMv : register(u0);
 RWTexture2D<float4> O0 : register(u0);
 RWTexture2D<float4> O1 : register(u1);
 RWTexture2D<float> OutRes : register(u0);
-RWTexture2D<unorm float4> OutH : register(u0);
+RWTexture2D<float4> OutH : register(u0);
 
 int2 inSrc(int2 p) { return clamp(p, int2(0, 0), int2(src) - 1); }
 float Y(Texture2D<float4> t, int2 p) { return dot(t[inSrc(p)].rgb, float3(.299, .587, .114)); }
 
-// Eight spatially distributed samples per block (rather than a 4x4 grid).
+// Eight spatially distributed samples per 8x8 block. The score is normalized
+// to [0,1] so the confidence thresholds remain independent of sample count.
 float sad(int2 o, int2 v) {
-    float s = 0;
+    float sum = 0;
     [unroll] for (int i = 0; i < 8; i++) {
         int2 p = o + int2((i * 5) & 7, (i * 3) & 7);
-        s += abs(Y(Cur, p) - Y(Prev, p + v));
+        sum += abs(Y(Cur, p) - Y(Prev, p + v));
     }
-    return s;
+    return sum * 0.125;
 }
 
-// Coarse-to-fine cross search: 12 candidates x 8 samples instead of
-// 24 candidates x 16 samples. Temporal is opt-in because this pass costs GPU time.
+float blockDetail(int2 o) {
+    float values[8];
+    float mean = 0;
+    [unroll] for (int i = 0; i < 8; i++) {
+        int2 p = o + int2((i * 5) & 7, (i * 3) & 7);
+        values[i] = Y(Cur, p);
+        mean += values[i];
+    }
+    mean *= 0.125;
+    float variation = 0;
+    [unroll] for (int j = 0; j < 8; j++) variation += abs(values[j] - mean);
+    return variation * 0.125;
+}
+
+// A compact block matcher inspired by temporal upscalers: motion is accompanied
+// by photometric confidence and matching error. It is optical-flow estimation,
+// not access to the game's actual object/camera motion vectors.
 [numthreads(8, 8, 1)] void cs_motion(uint3 id : SV_DispatchThreadID) {
     if (id.x >= (src.x + 7) / 8 || id.y >= (src.y + 7) / 8) return;
-    int2 o = id.xy * 8, best = 0;
-    float bs = sad(o, best);
+    int2 o = int2(id.xy) * 8;
+    int2 best = 0;
+    float zeroMotionScore = sad(o, best);
+    float bestScore = zeroMotionScore;
+
+    // Coarse-to-fine cross search: 12 candidates x 8 samples.
     [unroll] for (int step = 0; step < 3; step++) {
         int radius = 4 >> step;
-        int2 c = best;
+        int2 center = best;
         [unroll] for (int k = 0; k < 4; k++) {
-            int2 d = (k == 0) ? int2(-1, 0) : (k == 1) ? int2(1, 0) :
-                     (k == 2) ? int2(0, -1) : int2(0, 1);
-            int2 v = c + d * radius;
-            float s = sad(o, v);
-            if (s < bs) { bs = s; best = v; }
+            int2 direction = (k == 0) ? int2(-1, 0) : (k == 1) ? int2(1, 0) :
+                             (k == 2) ? int2(0, -1) : int2(0, 1);
+            int2 candidate = center + direction * radius;
+            float candidateScore = sad(o, candidate);
+            if (candidateScore < bestScore) {
+                bestScore = candidateScore;
+                best = candidate;
+            }
         }
     }
-    OutMv[id.xy] = best;
+
+    // Motion evidence compares the winning match with the zero-motion baseline.
+    // Texture confidence suppresses ambiguous flow in flat/repetitive regions
+    // without adding another expensive bank of SAD texture samples.
+    float fitConfidence = 1.0 - smoothstep(0.018, 0.12, bestScore);
+    float motionEvidence = saturate((zeroMotionScore - bestScore) / max(zeroMotionScore, 0.01));
+    float uniqueness = (best.x == 0 && best.y == 0) ? 0.8 : motionEvidence;
+    float textureConfidence = lerp(0.35, 1.0, smoothstep(0.006, 0.055, blockDetail(o)));
+    float confidence = fitConfidence * textureConfidence * lerp(0.55, 1.0, uniqueness);
+    OutMv[id.xy] = float4(float2(best), saturate(confidence), bestScore);
 }
 
 [numthreads(8, 8, 1)] void cs_conv1(uint3 id : SV_DispatchThreadID) {
@@ -80,9 +107,20 @@ float sad(int2 o, int2 v) {
     [unroll] for (uint k = 0; k < 4; k++) OutRes[id.xy * 2 + uint2(k & 1, k >> 1)] = r[k];
 }
 
-// Edge-aware composition: protect thin HUD glyphs and high-contrast edges from
-// neural overshoot and temporal ghosting. The learned residual remains strongest
-// in low/medium-contrast regions where missing detail is most ambiguous.
+// YCoCg makes temporal clipping less likely to create hue shifts than independent
+// RGB clamping. This is a low-cost approximation to the history validation used by
+// modern temporal upscalers; no depth or authoritative game motion data is available.
+float3 toYCoCg(float3 c) {
+    return float3(dot(c, float3(.25, .5, .25)), .5 * (c.r - c.b),
+                  -.25 * c.r + .5 * c.g - .25 * c.b);
+}
+float3 fromYCoCg(float3 c) {
+    return float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
+}
+
+// Edge-aware reconstruction protects fine UI strokes while retaining more history
+// in stable regions. Reprojected history is clipped in YCoCg and weighted by the
+// block match confidence to reduce disocclusion trails and flickering.
 [numthreads(8, 8, 1)] void cs_temporal(uint3 id : SV_DispatchThreadID) {
     if (id.x >= outSize.x || id.y >= outSize.y) return;
     float2 uv = (id.xy + .5) / outSize;
@@ -93,49 +131,39 @@ float sad(int2 o, int2 v) {
     float3 s = Cur[inSrc(p + int2(0,  1))].rgb;
     float3 w = Cur[inSrc(p + int2(-1, 0))].rgb;
     float3 e = Cur[inSrc(p + int2( 1, 0))].rgb;
-    float yn = dot(n, float3(.299,.587,.114));
-    float ys = dot(s, float3(.299,.587,.114));
-    float yw = dot(w, float3(.299,.587,.114));
-    float ye = dot(e, float3(.299,.587,.114));
-    float gx = abs(ye - yw), gy = abs(ys - yn);
-    float edge = max(gx, gy);
-    float localActivity = .25 * (abs(yn - y0) + abs(ys - y0) + abs(yw - y0) + abs(ye - y0));
-    float edgeGuard = 1 - smoothstep(.06, .22, edge);
-
-    // Content-adaptive reconstruction confidence. Flat regions receive less
-    // learned residual, while textured regions can use more of the network output.
-    float textureConfidence = smoothstep(.012, .10, localActivity);
-    float edgeOrientation = abs(gx - gy) / (gx + gy + .01);
-    float thinStructure = smoothstep(.055, .17, edge) * (0.35 + 0.65 * edgeOrientation);
-    float chroma = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
-    float colorGuard = smoothstep(.10, .32, chroma);
-    float uiProtection = (flags & 8)
-        ? saturate(thinStructure * (1 - .35 * smoothstep(.14, .30, localActivity)))
-        : 0;
+    float edge = max(max(abs(dot(n, float3(.299,.587,.114)) - y0), abs(dot(s, float3(.299,.587,.114)) - y0)),
+                     max(abs(dot(w, float3(.299,.587,.114)) - y0), abs(dot(e, float3(.299,.587,.114)) - y0)));
+    float edgeGuard = 1.0 - smoothstep(.06, .22, edge);
 
     if (flags & 1) {
         float residual = Res.SampleLevel(Lin, uv, 0);
-        // Avoid inventing luminance detail over thin glyphs/crosshairs and
-        // reduce grayscale residual injection into strongly saturated pixels.
-        float neuralWeight = aiStrength * lerp(.55, 1.0, textureConfidence);
-        neuralWeight *= (1 - .90 * uiProtection) * (1 - .18 * colorGuard);
-        c = saturate(c + residual * neuralWeight);
+        float neuralWeight = lerp(.30, 1.0, edgeGuard);
+        float3 neuralY = toYCoCg(c);
+        neuralY.x += residual * neuralWeight;
+        c = saturate(fromYCoCg(neuralY));
     }
+
     if (flags & 2) {
-        int2 motion = int2(Mv[p / 8]);
-        float2 huv = uv + motion / float2(src);
-        if (all(huv >= 0) && all(huv <= 1)) {
-            float3 lo = min(c, min(min(n, s), min(w, e)));
-            float3 hi = max(c, max(max(n, s), max(w, e)));
-            float3 h = Hist.SampleLevel(Lin, huv, 0).rgb;
-            float3 clipped = clamp(h, lo, hi);
-            // A motion-compensated pixel that agrees with the previous capture
-            // is stable. This is especially useful for stationary HUD/text edges.
-            float previousY = Y(Prev, inSrc(p + motion));
-            float stability = saturate(1 - 8 * abs(y0 - previousY));
-            float edgeHistory = lerp(edgeGuard, 1.0, stability * uiProtection);
-            float temporalWeight = .6 * edgeHistory * saturate(1 - 6 * length(h - c));
-            c = lerp(c, clipped, temporalWeight);
+        float4 flow = Mv[p / 8];
+        float2 huv = uv + flow.xy / float2(src);
+        if (flow.z > .01 && all(huv >= 0) && all(huv <= 1)) {
+            float3 yc = toYCoCg(c);
+            float3 yn = toYCoCg(n), ys = toYCoCg(s);
+            float3 yw = toYCoCg(w), ye = toYCoCg(e);
+            float3 lo = min(yc, min(min(yn, ys), min(yw, ye)));
+            float3 hi = max(yc, max(max(yn, ys), max(yw, ye)));
+            float3 margin = (hi - lo) * .12 + float3(.002, .001, .001);
+            float3 history = Hist.SampleLevel(Lin, huv, 0).rgb;
+            float3 rawHistoryY = toYCoCg(history);
+            float3 historyY = clamp(rawHistoryY, lo - margin, hi + margin);
+            float3 clippedHistory = saturate(fromYCoCg(historyY));
+            // Reject based on the unclipped discrepancy; otherwise clipping could
+            // make a very old/disoccluded sample appear deceptively trustworthy.
+            float3 delta = abs(rawHistoryY - yc);
+            float disagreement = delta.x + .45 * length(delta.yz);
+            float agreement = 1.0 - smoothstep(.035, .16, disagreement);
+            float temporalWeight = .86 * flow.z * agreement * lerp(.25, 1.0, edgeGuard);
+            c = lerp(c, clippedHistory, saturate(temporalWeight));
         }
     }
     OutH[id.xy] = float4(c, 1);
