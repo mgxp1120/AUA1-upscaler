@@ -29,7 +29,9 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn("slotHeld = false;\n        slotWaitSince = 0;", self.main)
 
     def test_free_threaded_capture_callback_only_signals_the_render_thread(self):
-        self.assertIn("pool.FrameArrived([](auto&&, auto&&) { SetEvent(frameEvent); });", self.main)
+        self.assertIn("pool.FrameArrived([](auto&&, auto&&) {", self.main)
+        self.assertIn("frameArrivalCallbacks.fetch_add(1, std::memory_order_relaxed)", self.main)
+        self.assertIn("SetEvent(frameEvent);", self.main)
         self.assertNotIn("ID3D11Multithread", self.main)
         self.assertNotIn("SetMultithreadProtected(TRUE)", self.main)
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
@@ -90,6 +92,26 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn("context4_->Signal(fence_.get(), value)", self.main)
         self.assertIn("D3D11_QUERY_EVENT", self.main)
         self.assertIn("D3D11_ASYNC_GETDATA_DONOTFLUSH", self.main)
+
+    def test_capture_diagnostics_separate_arrivals_pool_drain_and_fresh_frames(self):
+        self.assertIn("frameArrivalCallbacks.fetch_add(1, std::memory_order_relaxed)", self.main)
+        self.assertIn("const double callbackFps =", self.main)
+        self.assertIn("const double poolFramesFps =", self.main)
+        self.assertIn("const double timestampFps = captureIntervalMs > 0.0 ? 1000.0 / captureIntervalMs : 0.0;", self.main)
+        self.assertIn("WGC eventos %.0f/s | pool %.0f/s | novos ~%.1f/s", self.main)
+        self.assertNotIn("Captura %.0f (intervalo", self.main)
+
+    def test_gpu_completion_event_is_polled_even_when_no_capture_is_pending(self):
+        self.assertIn("gpuFrameGate.poll(ctx.get());", self.main)
+        self.assertIn("const bool needGpu = gpuFrameGate.pendingCount() > 0;", self.main)
+        self.assertNotIn("const bool needGpu = work && gpuFrameGate.pendingCount() > 0;", self.main)
+
+    def test_present_cpu_time_and_per_process_local_memory_budget_are_measured(self):
+        self.assertIn("presentCpuMs = double(presentEnd.QuadPart - presentStart.QuadPart)", self.main)
+        self.assertIn("com_ptr<IDXGIAdapter3> memoryAdapter", self.main)
+        self.assertIn("QueryVideoMemoryInfo(", self.main)
+        self.assertIn("DXGI_MEMORY_SEGMENT_GROUP_LOCAL", self.main)
+        self.assertIn("VRAM AUA1", self.main)
 
 if __name__ == "__main__":
     unittest.main()
