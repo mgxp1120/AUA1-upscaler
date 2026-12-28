@@ -112,3 +112,7 @@ O fluxo de treino usa referências HR, degradações variadas e validação sepa
 ## Validação
 
 A validação automática do GitHub Actions compila os shaders com FXC e o executável com MSVC em Windows. Este pacote teve testes Python locais e round-trip de exportação HLSL dos dois modelos. O build Windows/FXC, a renderização DXGI e os testes de FPS precisam ser confirmados no runner Windows e no PC de destino; este ambiente não dispõe de MSVC/FXC nem de sessão DXGI.
+
+## Diagnóstico da espera GPU × DXGI
+
+O painel também separa o tempo de conclusão do gate GPU e a espera do frame-latency waitable object da swap chain. `gate` mede o intervalo entre a submissão do trabalho do AUA1 e a observação de que a GPU concluiu a query/fence; inclui escalonamento e contenção da GPU compartilhada, não somente tempo de execução dos shaders. `slot` mede quanto o AUA1 aguarda o objeto de latência liberar o próximo quadro. `wake F/L/G/T` conta despertares do loop por evento de captura WGC, objeto de latência DXGI, evento de conclusão do fence e timeout. Isso permite distinguir espera de captura, fila GPU e sincronização do overlay; os contadores são janelas de diagnóstico e não são FPS do jogo.
