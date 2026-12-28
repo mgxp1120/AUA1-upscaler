@@ -140,7 +140,7 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn("applyPendingOutputScale();", self.main)
         self.assertIn("WaitForSingleObjectEx(latencyHandle, 0, FALSE)", self.main)
         self.assertIn("saida auto %u%%", self.main)
-        self.assertIn("float(drawScale[2])", self.main)
+        self.assertIn("float drawScale[2], reserved[2];", self.main)
 
     def test_output_viewports_scale_with_the_dxgi_back_buffer(self):
         self.assertIn("float(DW) * outputScaleX, float(DH) * outputScaleY", self.main)
