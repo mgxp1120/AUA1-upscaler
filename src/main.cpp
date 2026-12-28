@@ -385,6 +385,15 @@ bool outputScaleResizeFailed{};
 constexpr float kAdaptiveOutputScales[]{1.0f, 0.85f, 0.70f};
 constexpr unsigned kAdaptiveOutputPercent[]{100u, 85u, 70u};
 
+void beginSwapSlotWait() {
+    if (slotWaitSince) return;
+    slotWaitSince = GetTickCount64();
+    LARGE_INTEGER waitStart{};
+    QueryPerformanceCounter(&waitStart);
+    swapWaitStartQpc = waitStart.QuadPart;
+    ++swapWaitMisses;
+}
+
 void recordSwapSlotAcquired() {
     slotHeld = true;
     if (swapWaitStartQpc && qpcFrequency.QuadPart > 0) {
@@ -428,20 +437,17 @@ bool syncEnabled() { return IsDlgButtonChecked(ui, 8) == BST_CHECKED; }
 bool swapSlotReady() {
     if (!latencyHandle || !syncEnabled() || slotHeld) return true;
     if (WaitForSingleObjectEx(latencyHandle, 0, FALSE) == WAIT_OBJECT_0) recordSwapSlotAcquired();
-    else if (!slotWaitSince) {
-        slotWaitSince = GetTickCount64();
-        LARGE_INTEGER waitStart{};
-        QueryPerformanceCounter(&waitStart);
-        swapWaitStartQpc = waitStart.QuadPart;
-        ++swapWaitMisses;
-    } else if (GetTickCount64() - slotWaitSince > 250) {
+    else {
+        beginSwapSlotWait();
+        if (GetTickCount64() - slotWaitSince > 250) {
         ++swapWaitTimeouts;
         recordSwapSlotAcquired();
         // Fail open once if a driver exposes a waitable object that never signals.
         // Closing this handle disables only queue-depth pacing; Present still
         // follows the selected monitor-VSync or immediate mode.
-        CloseHandle(latencyHandle);
-        latencyHandle = nullptr;
+            CloseHandle(latencyHandle);
+            latencyHandle = nullptr;
+        }
     }
     return slotHeld;
 }
@@ -502,13 +508,7 @@ void applyPendingOutputScale() {
     if (latencyHandle && !slotHeld) {
         const DWORD ready = WaitForSingleObjectEx(latencyHandle, 0, FALSE);
         if (ready != WAIT_OBJECT_0) {
-            if (!slotWaitSince) {
-                slotWaitSince = GetTickCount64();
-                LARGE_INTEGER waitStart{};
-            QueryPerformanceCounter(&waitStart);
-            swapWaitStartQpc = waitStart.QuadPart;
-                ++swapWaitMisses;
-            }
+            beginSwapSlotWait();
             return;
         }
         recordSwapSlotAcquired();
@@ -1660,6 +1660,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         if (!overlay) { WaitMessage(); continue; }
         const bool work = pendingFrame || dirty;
         const bool needSlot = work && latencyHandle && !slotHeld && syncEnabled();
+        if (needSlot) beginSwapSlotWait();
         const bool needGpu = gpuFrameGate.pendingCount() > 0;
         const HANDLE gpuEvent = needGpu ? gpuFrameGate.completionEvent() : nullptr;
         HANDLE waitHandles[3]{frameEvent, nullptr, nullptr};
