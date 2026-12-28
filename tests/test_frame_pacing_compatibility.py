@@ -165,7 +165,7 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn("com_ptr<IDXGIAdapter3> memoryAdapter", self.main)
         self.assertIn("QueryVideoMemoryInfo(", self.main)
         self.assertIn("DXGI_MEMORY_SEGMENT_GROUP_LOCAL", self.main)
-        self.assertIn("VRAM AUA1", self.main)
+        self.assertIn("VRAM %ls", self.main)
 
 if __name__ == "__main__":
     unittest.main()
