@@ -24,6 +24,14 @@ O shader final de saída da reconstrução neural usa uma amostra central da tex
 
 O AUA1 reduz automaticamente apenas a nitidez extra quando o tempo GPU do estágio de desenho chega a 6 ms, há pelo menos quatro adiamentos da fila GPU na janela de medição ou a idade da captura passa de 55 ms. A rede neural, os pesos e o resíduo reconstruído continuam ativos. O estado aparece como “nitidez auto reduzida” no painel. A nitidez só volta ao valor selecionado após seis janelas consecutivas com desenho GPU até 3,5 ms, no máximo um adiamento e idade de captura até 45 ms. Essa histerese evita alternância rápida entre estados.
 
+## Resolução adaptativa da saída DXGI
+
+Sob pressão sustentada da GPU, o AUA1 pode reduzir apenas a resolução do backbuffer da sobreposição para 85% ou 70% do tamanho do monitor. A captura WGC, os passes convolucionais e o histórico neural continuam na resolução lógica original; o DXGI estica a imagem final para preencher a janela de overlay, usando DXGI_SCALING_STRETCH. Assim, 85% reduz a área de rasterização final para cerca de 72% da área nativa; 70% reduz para 49%.
+
+O controlador entra em modo econômico quando o estágio GPU de desenho atinge 8 ms, quando há pelo menos oito adiamentos GPU na janela de medição ou quando a idade da captura chega a 60 ms. Ele desce uma etapa por vez (100 → 85 → 70%). Para recuperar a resolução, exige oito janelas consecutivas com desenho até 5,5 ms, no máximo um adiamento e idade até 40 ms; sobe uma etapa por vez. O painel mostra saida auto 100/85/70%.
+
+Reduzir o backbuffer não reduz o custo da captura nem da rede neural. É um compromisso de qualidade da saída: 85% pode suavizar um pouco a imagem; 70% pode suavizar mais, embora a textura neural original permaneça em resolução lógica alta. Se o driver não aceitar a alteração, o AUA1 mantém o tamanho anterior, tenta recuperar a RTV e desativa novas tentativas automáticas nesta sessão. A aplicação não altera os pesos da IA.
+
 ## Limites de compatibilidade
 
 Use o jogo em **janela** ou **janela sem bordas**. Tela cheia exclusiva pode não ser capturável pelo WGC; conteúdo protegido, certos anti-cheats, janelas elevadas com permissões diferentes e caminhos específicos do driver também podem bloquear ou limitar a captura. Portanto, compatibilidade com literalmente qualquer jogo não pode ser garantida por uma captura externa por janela. Se o jogo não expuser frames à API de captura, o AUA1 precisa de outro método de integração, não de mais ajustes de VSync.
