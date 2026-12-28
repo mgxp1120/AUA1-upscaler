@@ -21,9 +21,9 @@ class FramePacingCompatibilityTests(unittest.TestCase):
     def test_overlay_presentation_is_nonblocking_and_latency_limited(self):
         self.assertIn("DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT", self.main)
         self.assertIn("SetMaximumFrameLatency(1)", self.main)
-        self.assertIn("chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT)", self.main)
-        self.assertNotIn("Present(syncEnabled() ? 1 : 0", self.main)
-        self.assertIn("Ritmo adaptativo", self.main)
+        self.assertIn("syncEnabled()\n        ? chain->Present(1, 0)\n        : chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT)", self.main)
+        self.assertIn("VSync do monitor", self.main)
+        self.assertIn("DXGI_PRESENT_DO_NOT_WAIT", self.main)
         self.assertIn("GetFrameLatencyWaitableObject", self.main)
         self.assertIn("DXGI_ERROR_WAS_STILL_DRAWING", self.main)
         self.assertIn("slotHeld = false;\n        slotWaitSince = 0;", self.main)
@@ -49,9 +49,11 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertNotIn("timeBeginPeriod(1)", self.main)
 
     def test_message_loop_waits_for_capture_event_without_four_ms_spin(self):
-        self.assertIn("MsgWaitForMultipleObjects(needSlot ? 2 : 1, waitHandles, FALSE", self.main)
+        self.assertIn("MsgWaitForMultipleObjects(handleCount, waitHandles, FALSE", self.main)
+        self.assertIn("gpuFrameGate.completionEvent()", self.main)
+        self.assertIn("timeoutMs = 2", self.main)
+        self.assertIn("work && !needSlot && !needGpu) timeoutMs = 8", self.main)
         self.assertNotIn("WaitForSingleObject(frameEvent, 4)", self.main)
-        self.assertIn("work && !needSlot ? 8 : 50", self.main)
 
     def test_capture_coalescing_drops_are_counted_separately(self):
         self.assertIn("if (pendingFrame) ++captureStaleDrops", self.main)
@@ -75,6 +77,19 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn("tela cheia exclusiva", self.readme.lower())
         self.assertIn("anti-cheat", self.readme.lower())
 
+    def test_single_slot_pending_count_never_reads_past_the_array(self):
+        gate = self.main.split("class GpuFrameGate {", 1)[1].split("\n\nHWND ui", 1)[0]
+        self.assertIn("std::array<Slot, 1> slots_", self.main)
+        self.assertIn("for (auto const& slot : slots_) count += slot.pending ? 1u : 0u;", gate)
+        self.assertNotIn("slots_[1]", gate)
+
+    def test_gpu_fence_completion_is_event_driven_with_query_fallback(self):
+        self.assertIn("#include <d3d11_4.h>", self.main)
+        self.assertIn("CreateFence(0, D3D11_FENCE_FLAG_NONE", self.main)
+        self.assertIn("SetEventOnCompletion(value, completionEvent_)", self.main)
+        self.assertIn("context4_->Signal(fence_.get(), value)", self.main)
+        self.assertIn("D3D11_QUERY_EVENT", self.main)
+        self.assertIn("D3D11_ASYNC_GETDATA_DONOTFLUSH", self.main)
 
 if __name__ == "__main__":
     unittest.main()
