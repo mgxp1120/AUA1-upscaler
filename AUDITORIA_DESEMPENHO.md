@@ -38,3 +38,16 @@ Os modelos são redes convolucionais espaciais pequenas e geram um resíduo de l
 ## Como validar a revisão
 
 Comparar o mesmo jogo/cena, mesma resolução interna e mesma nitidez, com IA desligada, Leve e Alta; desligar ML online e Temporal durante a linha de base. Registrar FPS do jogo, frametime, GPU, VRAM, idade de captura, CPU envio, GPU ms e descartes. Uma melhora em FPS do AUA1 não basta: é necessário verificar que o frametime do jogo também melhora.
+
+
+## Achados adicionais — cadência e sincronização
+
+A leitura do caminho de execução mostrou que o timestamp `Direct3D11CaptureFrame.SystemRelativeTime` era usado apenas para calcular idade/intervalo; ele não controlava a cadência de apresentação. O modo chamado “Ritmo adaptativo” apenas aguardava o waitable object e limitava a fila do swap chain. O código, porém, chamava sempre `Present(0, DXGI_PRESENT_DO_NOT_WAIT)`, que não sincroniza a imagem ao VBlank. Isso explica por que a opção não representava uma sincronização real com a atualização do monitor.
+
+A revisão agora usa `Present(1, 0)` quando **VSync do monitor** está ligado e conserva `Present(0, DXGI_PRESENT_DO_NOT_WAIT)` como modo imediato opcional. Também usa um fence D3D11.4 com evento Win32 para acordar a thread quando o trabalho GPU termina; a query `D3D11_QUERY_EVENT` é mantida como fallback para drivers sem essa interface.
+
+Foi identificado ainda um erro objetivo: depois que o gate GPU foi reduzido para `std::array<Slot, 1>`, `pendingCount()` continuou somando `slots_[0]` e `slots_[1]`. Essa leitura excedia o array e foi substituída por uma iteração sobre os slots válidos.
+
+### Limite da conclusão
+
+Esses achados demonstram defeitos no controle de apresentação e uma leitura fora dos limites; não provam, sem medição na RX 560, que sejam a única causa da sensação de travamento. A API WGC entrega frames do compositor, não o evento nativo de apresentação do jogo. A sincronização introduzida alinha o overlay ao VBlank, mas não sincroniza o pipeline interno do jogo nem elimina cadência irregular quando o FPS do jogo não se divide pelo refresh do monitor.
