@@ -85,3 +85,12 @@ A redução do backbuffer não reduz a resolução de entrada do jogo nem a reso
 WGC pode não capturar tela cheia exclusiva, conteúdo protegido, alguns anti-cheats ou aplicações com diferenças de integridade. O comportamento também depende do driver e da composição do Windows. A sobreposição não pode prometer sincronização exata com qualquer jogo sem integração com o motor ou interceptação de apresentação.
 
 O fallback de query mantém suporte a drivers sem D3D11.4 fence. O VSync de monitor usa a API normal de apresentação DXGI; se o driver ou compositor limitar a taxa, os frames aceitos podem ser menores que o refresh físico.
+
+## Espera do gate GPU versus slot DXGI
+
+O painel detalhado apresenta:
+- `gate Xms (pY nZ)`: última latência observada entre `GpuFrameGate::submit` e a primeira consulta que encontra o slot concluído; `p` é o pico da janela e `n` é a quantidade de conclusões observadas. Não é tempo puro de shader: inclui espera de escalonamento/preempção na GPU compartilhada.
+- `slot X+Yms xN timeoutM`: última espera concluída do `IDXGISwapChain2::GetFrameLatencyWaitableObject`, espera atual ainda em andamento, número de ciclos de espera iniciados e quantidade de vezes em que o modo fail-open precisou desabilitar o handle após 250 ms.
+- `wake F/L/G/T`: despertares observados no loop por frame WGC, slot DXGI, evento GPU/fence e timeout. Eventos da fila de mensagens do Windows não são incluídos nesses quatro contadores.
+
+O tempo de espera do slot começa antes de `MsgWaitForMultipleObjects` bloquear, portanto cobre tanto o caso em que o loop acorda diretamente pelo handle como o caso em que acorda por WGC e encontra o handle ainda indisponível. Isso corrige a lacuna do contador anterior de adiamentos GPU, que só aumentava depois de o slot DXGI já estar livre.
