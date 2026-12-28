@@ -10,7 +10,7 @@ Quando disponíveis, `ID3D11Device5` e `ID3D11DeviceContext4` permitem criar um 
 
 Foi corrigido um erro de limite introduzido na versão anterior: `GpuFrameGate` possuía `std::array<Slot, 1>`, mas `pendingCount()` lia `slots_[1]`. A contagem agora percorre apenas os elementos existentes.
 
-O painel mostra intervalo/idade WGC, capturas substituídas, descartes por GPU ocupada e recusas Present. `Present/s` é o número de submissões aceitas pela swap chain, não o número de frames únicos do jogo nem o scanout físico do monitor.
+O painel mostra intervalo/idade WGC, capturas substituídas, adiamentos por GPU ocupada e recusas Present. `Present/s` é o número de submissões aceitas pela swap chain, não o número de frames únicos do jogo nem o scanout físico do monitor.
 
 ## O que a sincronização consegue e o que não consegue
 
