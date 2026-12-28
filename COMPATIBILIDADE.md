@@ -21,6 +21,20 @@ O callback `CreateFreeThreaded` apenas sinaliza `frameEvent`. A thread principal
 
 O AUA1 é uma sobreposição externa. Ele **não** intercepta o `Present` do jogo e não recebe os timestamps internos do motor, motion vectors, profundidade ou jitter. Por isso, VSync do monitor alinha a sobreposição ao refresh físico, mas não garante sincronização de fase um a um com a cadência interna do jogo. Quando o jogo produz 50 FPS num monitor de 72 Hz, a imagem mais recente pode ser repetida em alguns refreshes; isso é diferente de criar quadros novos.
 
+## Diagnóstico de captura e orçamento de memória (telemetria nova)
+
+A linha superior separa três medidas que não devem ser confundidas:
+
+- **WGC eventos/s:** callbacks `FrameArrived` observados na thread interna do frame pool.
+- **pool/s:** objetos `Direct3D11CaptureFrame` retirados por `TryGetNextFrame`. Pode contar frames intermediários que são substituídos antes do processamento final.
+- **novos/s:** estimativa de cadência pelas diferenças entre `SystemRelativeTime` de frames processados (`1000 / intervalo`). Esta é a estimativa mais útil para saber quantas imagens novas chegam ao pipeline; compare com `IA` e `Present`.
+
+A **idade** agora é recalculada continuamente a partir do timestamp QPC da última captura, inclusive enquanto não chega um frame novo. Portanto, deve aumentar quando a imagem capturada fica parada.
+
+A linha final separa `CPU` (tempo total CPU entre iniciar o processamento e terminar a apresentação) de `Present` (tempo gasto dentro da chamada DXGI). `GPU ms` mede apenas os comandos do AUA1, não o trabalho total da GPU usado pelo jogo e pelo compositor.
+
+`VRAM AUA1 proc.` consulta `IDXGIAdapter3::QueryVideoMemoryInfo` e mostra o uso local atribuído ao processo AUA1 e o orçamento local do processo. **Não representa a VRAM total do jogo ou de todos os processos**; compare com o uso total que ferramentas externas mostram.
+
 ## Diagnóstico do painel
 
 | Campo | Interpretação |
