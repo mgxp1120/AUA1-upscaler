@@ -1,42 +1,52 @@
-# Compatibilidade — revisão do AUA1
+# Compatibilidade e cadência — revisão de sincronização
 
-Esta revisão prioriza sincronização do WGC/D3D11, baixa latência e diagnóstico. Os modelos e pesos Leve/Alta foram mantidos sem retreinamento nesta etapa.
+Esta revisão trata separadamente a frequência das capturas WGC, a conclusão do trabalho GPU e a apresentação da sobreposição. A sincronização com o monitor não deve ser confundida com sincronização direta com o motor do jogo.
 
-## O que mudou
+## Comportamento de apresentação
 
-- O callback `CreateFreeThreaded` da WGC apenas sinaliza `frameEvent`; cópias, dispatches, queries e desenho usam o contexto imediato na mesma thread principal. A proteção `ID3D11Multithread` foi removida porque não havia chamadas concorrentes ao contexto e ela adicionava uma seção crítica a cada chamada D3D11.
-- O loop é orientado pelo evento da captura WGC e mensagens da interface. Um timeout de 50 ms verifica foco/minimização sem polling fixo de 4 ms.
-- O AUA1 permite apenas um frame pendente no gate GPU (um slot; a versão anterior tinha dois slots). Se a GPU não concluiu o anterior, a captura mais nova é descartada em vez de aumentar a latência com uma fila.
-- O profiler GPU coleta timestamps em 1 de cada 8 frames para diminuir o custo das medições.
-- O status separa capturas intermediárias substituídas, descartes porque a GPU ainda está ocupada e recusas de apresentação pelo DXGI.
-- O overlay sempre apresenta com intervalo zero e `DXGI_PRESENT_DO_NOT_WAIT`: não cria um segundo relógio de VSync sobre o jogo.
-- A opção `Ritmo adaptativo` usa o waitable object da swap chain para limitar a fila a um frame sem esperar o VSync do overlay. Se `Present` for recusado com `DXGI_ERROR_WAS_STILL_DRAWING`, o token local é liberado para aguardar o próximo sinal, em vez de repetir tentativas imediatas. Se um driver entregar um handle que não sinaliza em 250 ms, o AUA1 desativa apenas esse gate e continua com apresentação não bloqueante.
+- **VSync do monitor ligado (padrão):** o AUA1 chama `Present(1, 0)`. O DXGI agenda o conteúdo do overlay para um VBlank do monitor.
+- **VSync desligado:** o AUA1 chama `Present(0, DXGI_PRESENT_DO_NOT_WAIT)`; a atualização é imediata e não espera o VBlank.
+- Quando a swap chain suporta o recurso, `SetMaximumFrameLatency(1)` e o waitable object limitam a profundidade de apresentações enfileiradas. O waitable object não é, por si só, um sinal de VBlank.
+- A fila de processamento GPU continua limitada a um frame. Capturas antigas são substituídas pela mais recente para não transformar falta de desempenho em latência crescente.
 
-## Como interpretar o status
+## Sinalização de conclusão GPU
 
-| Campo | O que indica |
+- Em dispositivos que expõem `ID3D11Device5` e `ID3D11DeviceContext4`, o AUA1 cria um `ID3D11Fence`, registra `SetEventOnCompletion` e sinaliza o fence depois de submeter o desenho. O evento Win32 é incluído no loop de mensagens, acordando a thread quando o trabalho GPU termina.
+- Se a interface/fence não estiver disponível ou a operação falhar, o código usa o `D3D11_QUERY_EVENT` existente. Nesse fallback, o loop consulta a query a cada 2 ms somente enquanto há trabalho esperando pela GPU.
+- A consulta de conclusão não força `Flush` nem espera bloqueante pela GPU. O evento de fence é apenas um sinal de conclusão; o limite de um frame em voo permanece em vigor.
+
+## Captura e sincronização com o jogo
+
+O callback `CreateFreeThreaded` apenas sinaliza `frameEvent`. A thread principal drena o frame pool WGC até a captura mais recente, calcula a idade e intervalo por `SystemRelativeTime`, copia a textura, executa os passes opcionais e apresenta o resultado. O timestamp de WGC é o horário QPC em que o compositor renderizou o frame.
+
+O AUA1 é uma sobreposição externa. Ele **não** intercepta o `Present` do jogo e não recebe os timestamps internos do motor, motion vectors, profundidade ou jitter. Por isso, VSync do monitor alinha a sobreposição ao refresh físico, mas não garante sincronização de fase um a um com a cadência interna do jogo. Quando o jogo produz 50 FPS num monitor de 72 Hz, a imagem mais recente pode ser repetida em alguns refreshes; isso é diferente de criar quadros novos.
+
+## Diagnóstico do painel
+
+| Campo | Interpretação |
 |---|---|
-| `Captura` | Frames que o AUA1 retirou do frame pool WGC por segundo. |
-| `intervalo` | Intervalo médio suavizado entre os timestamps do compositor. |
-| `idade` | Tempo entre o timestamp WGC e o instante em que o AUA1 processa a captura. Não é a latência até a tela. |
-| `IA` | Frames de captura que passaram pelo processamento do AUA1 por segundo. |
-| `Present` | Submissões aceitas pela swap chain por segundo, não o scanout físico do monitor. |
-| `fila GPU 0/1` | Se a consulta do único frame enviado anteriormente já concluiu. |
-| `descartes captura` | Capturas antigas substituídas por uma captura mais nova enquanto o pool era drenado. |
-| `descartes GPU` | Capturas descartadas porque o frame anterior ainda não havia terminado na GPU. |
-| `descartes Present` | Atualizações recusadas pelo DXGI porque não poderia apresentá-las sem espera. |
-| `GPU ms` | Tempo aproximado por etapa GPU; amostragem 1/4 de frames. |
-| `CPU envio` | Tempo CPU gasto preparando/submetendo o frame atual. |
+| `Captura` | Frames retirados do frame pool WGC por segundo. |
+| `intervalo` | Intervalo suavizado entre timestamps do compositor. |
+| `idade` | Diferença entre timestamp WGC e instante em que AUA1 processa a captura; não é latência até o pixel. |
+| `IA` | Capturas processadas pelo pipeline AUA1 por segundo. |
+| `Present` | Submissões aceitas pela swap chain por segundo; não é medição de scanout nem de frames únicos do jogo. |
+| `fila GPU 0/1` | Estado do único trabalho que pode estar em voo. |
+| `descartes captura` | Capturas antigas substituídas por uma mais nova durante a drenagem do pool. |
+| `descartes GPU` | Tentativas adiadas porque o trabalho anterior ainda não concluiu. |
+| `descartes Present` | Atualizações recusadas pelo DXGI no modo não bloqueante. |
+| `GPU ms` | Tempo aproximado por etapa, amostrado em 1 de cada 8 frames. |
+| `CPU envio` | Tempo CPU preparando e submetendo o frame. |
 
-## Sequência de teste sugerida
+## Sequência de validação no PC
 
-1. Use janela sem bordas ou janela normal. Teste primeiro com o VSync do jogo desligado e o `Ritmo adaptativo` ligado; depois compare com o VSync do jogo ligado.
-2. Para separar o custo da IA do custo de captura/apresentação, faça uma rodada com IA desligada, Temporal desligado e ML desligado.
-3. Depois repita com IA Leve; só então ligue ML e compare. Alta deve ser testada por último.
-4. Anote as três linhas de status durante uma cena movimentada e outra parada. Se `descartes GPU` subir continuamente e `IA` ficar bem abaixo de `Captura`, a GPU não está acompanhando o custo de reconstrução. Se `idade` já vier alta mesmo com IA desligada, o gargalo está antes da rede neural (captura/composição/janela).
+1. Use janela sem bordas ou janela normal; confirme que o Windows está configurado no refresh desejado do monitor.
+2. Teste VSync do monitor ligado e desligado na mesma cena, com o mesmo limite do jogo.
+3. Comece com IA desligada, Temporal desligado e ML desligado. Depois teste Leve, Alta e Temporal separadamente.
+4. Compare o frametime do jogo (por exemplo, no overlay de diagnóstico que você já usa), além de `Captura`, `IA`, `Present`, `idade`, fila e descartes.
+5. Se `Captura` ficar acima de `IA` e `descartes GPU` subir, o pipeline não está acompanhando as capturas. Se `Present` ficar limitado ao refresh mas `Captura` estiver abaixo, o overlay está repetindo a captura mais recente em parte dos refreshes.
 
-## Limitações reais
+## Limites de compatibilidade
 
-WGC não garante captura de tela cheia exclusiva, conteúdo protegido, alguns anti-cheats, janelas com níveis de integridade diferentes ou todo modo de apresentação. Uma captura externa não recebe vetores de movimento do motor, não controla a fila interna do jogo e não consegue prometer compatibilidade literal com todo título.
+WGC pode não capturar tela cheia exclusiva, conteúdo protegido, alguns anti-cheats ou aplicações com diferenças de integridade. O comportamento também depende do driver e da composição do Windows. A sobreposição não pode prometer sincronização exata com qualquer jogo sem integração com o motor ou interceptação de apresentação.
 
-Esta revisão foi validada com testes Python e inspeção estática do C++/HLSL, mas não foi compilada com MSVC/FXC nem executada no Windows neste ambiente Linux. O build do GitHub Actions e o teste prático de WD2/Subnautica continuam necessários.
+O fallback de query mantém suporte a drivers sem D3D11.4 fence. O VSync de monitor usa a API normal de apresentação DXGI; se o driver ou compositor limitar a taxa, os frames aceitos podem ser menores que o refresh físico.
