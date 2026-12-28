@@ -46,3 +46,12 @@ O painel anterior chamava a contagem de objetos retirados do pool de “Captura�
 O orçamento consultado via DXGI é **por processo**; não deve ser interpretado como a VRAM total do jogo ou da máquina. O tempo GPU por etapa também cobre apenas os comandos do AUA1, não o uso global da GPU. Para sustentar a conclusão, precisamos comparar callbacks WGC, intervalo de timestamp, tempo Present e uso do AUA1 em uma execução real.
 
 Referências das APIs: `GraphicsCaptureSession.MinUpdateInterval` é uma configuração de intervalo mínimo, não uma taxa de captura garantida; `SystemRelativeTime` é o timestamp QPC do compositor. `IDXGIAdapter3::QueryVideoMemoryInfo` retorna uso e orçamento do processo, e a documentação avisa que exceder o orçamento pode causar stutter/paging.
+
+
+## Evidência adicional do teste em Watch Dogs 2
+
+A captura de tela do usuário mostra intervalo WGC de 64,6 ms, IA 16/s, Present 16/s, CPU envio 0,44 ms e tempos GPU do AUA1 somando aproximadamente 2,5 ms. O contador externo parece mostrar o jogo perto de 59 FPS, GPU em ~98% e memória global de vídeo em ~3,8/4,0 GB. O cenário é compatível com captura/composição do Windows entregando imagens novas em torno de 15,5 Hz, apesar de o jogo submeter mais quadros; a pressão de GPU/memória é uma hipótese plausível, ainda não comprovada.
+
+A versão anterior do painel misturava o total de objetos drenados do frame pool com a cadência de imagens novas, e calculava idade apenas no instante do processamento. Isso podia mostrar `Captura 32` mesmo com intervalo de 64,6 ms (~15,5 novas/s) e deixar `idade 0,0` congelada. A telemetria nova separa callbacks WGC/s, objetos drenados do pool/s, cadência estimada pelo timestamp, idade atualizada em tempo real, tempo CPU da chamada Present e uso/orçamento local de VRAM atribuído ao processo AUA1.
+
+O dado `VRAM AUA1 proc` é uso e orçamento do processo, não a ocupação total de VRAM da máquina. Os tempos GPU em `GPU ms` também pertencem apenas ao AUA1; não incluem o jogo nem o compositor. Essa distinção impede concluir que a IA custa 2,5 ms no total da GPU.
