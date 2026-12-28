@@ -21,7 +21,7 @@ Quando IA e Temporal estão desligados, o aplicativo usa o caminho direto de pix
 
 Use o jogo em **janela** ou **janela sem bordas**. Tela cheia exclusiva pode não ser capturável pelo WGC; conteúdo protegido, certos anti-cheats, janelas elevadas com permissões diferentes e caminhos específicos do driver também podem bloquear ou limitar a captura. Portanto, compatibilidade com literalmente qualquer jogo não pode ser garantida por uma captura externa por janela. Se o jogo não expuser frames à API de captura, o AUA1 precisa de outro método de integração, não de mais ajustes de VSync.
 
-O gate GPU não torna a IA mais rápida: ele evita que atraso vire uma fila longa. Com IA Alta em uma RX 560, se o painel mostrar descartes GPU frequentes, o processamento está acima do orçamento de tempo disponível; use Leve, diminua a resolução interna do jogo ou desligue Temporal/ML durante o diagnóstico.
+O gate GPU não torna a IA mais rápida: ele evita que atraso vire uma fila longa. Com IA Alta em uma RX 560, se o painel mostrar adiamentos GPU frequentes, o processamento está acima do orçamento de tempo disponível; use Leve, diminua a resolução interna do jogo ou desligue Temporal/ML durante o diagnóstico.
 
 ## Compilar
 
