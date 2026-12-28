@@ -436,8 +436,8 @@ bool resizeSwapChainBuffer(UINT width, UINT height) {
 
     swapBufferWidth = width;
     swapBufferHeight = height;
-    const float targetW = float(std::max(1, mon.right - mon.left));
-    const float targetH = float(std::max(1, mon.bottom - mon.top));
+    const float targetW = float(std::max<LONG>(1L, mon.right - mon.left));
+    const float targetH = float(std::max<LONG>(1L, mon.bottom - mon.top));
     outputScaleX = float(width) / targetW;
     outputScaleY = float(height) / targetH;
     return true;
@@ -460,8 +460,8 @@ void applyPendingOutputScale() {
 
     const int level = pendingOutputLevel;
     const float scale = kAdaptiveOutputScales[level];
-    const UINT monitorW = UINT(std::max(2, mon.right - mon.left));
-    const UINT monitorH = UINT(std::max(2, mon.bottom - mon.top));
+    const UINT monitorW = UINT(std::max<LONG>(2L, mon.right - mon.left));
+    const UINT monitorH = UINT(std::max<LONG>(2L, mon.bottom - mon.top));
     const UINT newW = std::max(2u, UINT(std::lround(float(monitorW) * scale)) & ~1u);
     const UINT newH = std::max(2u, UINT(std::lround(float(monitorH) * scale)) & ~1u);
 
