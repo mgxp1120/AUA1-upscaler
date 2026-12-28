@@ -32,8 +32,8 @@ O AUA1 é uma sobreposição externa. Ele **não** intercepta o `Present` do jog
 | `Present` | Submissões aceitas pela swap chain por segundo; não é medição de scanout nem de frames únicos do jogo. |
 | `fila GPU 0/1` | Estado do único trabalho que pode estar em voo. |
 | `descartes captura` | Capturas antigas substituídas por uma mais nova durante a drenagem do pool. |
-| `descartes GPU` | Tentativas adiadas porque o trabalho anterior ainda não concluiu. |
-| `descartes Present` | Atualizações recusadas pelo DXGI no modo não bloqueante. |
+| `adiamentos GPU` | Tentativas de envio adiadas porque o trabalho anterior ainda não concluiu; uma mesma captura pode gerar mais de uma tentativa. |
+| `recusas Present` | Chamadas de apresentação recusadas pelo DXGI no modo imediato não bloqueante; a imagem atual é tentada novamente. |
 | `GPU ms` | Tempo aproximado por etapa, amostrado em 1 de cada 8 frames. |
 | `CPU envio` | Tempo CPU preparando e submetendo o frame. |
 
@@ -43,7 +43,7 @@ O AUA1 é uma sobreposição externa. Ele **não** intercepta o `Present` do jog
 2. Teste VSync do monitor ligado e desligado na mesma cena, com o mesmo limite do jogo.
 3. Comece com IA desligada, Temporal desligado e ML desligado. Depois teste Leve, Alta e Temporal separadamente.
 4. Compare o frametime do jogo (por exemplo, no overlay de diagnóstico que você já usa), além de `Captura`, `IA`, `Present`, `idade`, fila e descartes.
-5. Se `Captura` ficar acima de `IA` e `descartes GPU` subir, o pipeline não está acompanhando as capturas. Se `Present` ficar limitado ao refresh mas `Captura` estiver abaixo, o overlay está repetindo a captura mais recente em parte dos refreshes.
+5. Se `Captura` ficar acima de `IA` e `adiamentos GPU` subir, o pipeline não está acompanhando as capturas. Se `Present` ficar limitado ao refresh mas `Captura` estiver abaixo, o overlay está repetindo a captura mais recente em parte dos refreshes.
 
 ## Limites de compatibilidade
 
