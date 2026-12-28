@@ -1483,7 +1483,7 @@ void tick() {
         const double activeSwapWaitMs = currentSwapWaitMs();
         wchar_t t[768];
         swprintf_s(t, 768,
-            L"WGC %.0f/s | pool %.0f/s | novos ~%.1f/s (%.1fms idade %.1fms) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | MinUpdate %ls | saida %u%% | nitidez %ls | fila %u/1 | substit %d / adiamentos GPU %d / recusas %d\nGPU1/8 cap %.2f mov %.2f IA %.2f comp %.2f desenho %.2f | CPU %.2f Present %.2f | gate %.1fms (p%.1f n%u) | slot %.1f+%.1fms x%u timeout%u | wake F%u L%u G%u T%u | VRAM %ls | pior %.0fms",
+            L"WGC %.0f/s | pool %.0f/s | novos ~%.1f/s (%.1fms idade %.1fms) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | MinUpdate %ls | saida %u%% | nitidez %ls | fila %u/1 | substit %d / adiamentos GPU %d / recusas %d\nGPU ms (amostra 1/8): cap %.2f mov %.2f IA %.2f comp %.2f desenho %.2f | CPU %.2f Present %.2f | gate %.1fms (p%.1f n%u) | slot %.1f+%.1fms x%u timeout%u | wake F%u L%u G%u T%u | VRAM %ls | pior %.0fms",
             callbackFps, poolFramesFps, timestampFps, captureIntervalMs, captureAgeMs, processFps, displayFps,
             W, H, DW, DH, names[sel(aiBox)], captureMinIntervalSet ? L"1ms" : L"padrao",
             kAdaptiveOutputPercent[adaptiveOutputLevel],
