@@ -440,11 +440,11 @@ bool swapSlotReady() {
     else {
         beginSwapSlotWait();
         if (GetTickCount64() - slotWaitSince > 250) {
-        ++swapWaitTimeouts;
-        recordSwapSlotAcquired();
-        // Fail open once if a driver exposes a waitable object that never signals.
-        // Closing this handle disables only queue-depth pacing; Present still
-        // follows the selected monitor-VSync or immediate mode.
+            ++swapWaitTimeouts;
+            recordSwapSlotAcquired();
+            // Fail open once if a driver exposes a waitable object that never signals.
+            // Closing this handle disables only queue-depth pacing; Present still
+            // follows the selected monitor-VSync or immediate mode.
             CloseHandle(latencyHandle);
             latencyHandle = nullptr;
         }
