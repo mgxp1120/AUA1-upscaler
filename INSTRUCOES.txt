@@ -13,7 +13,7 @@ ALTERAÇÕES DE SINCRONIZAÇÃO
 - O gate GPU mantém um único trabalho em voo. Em dispositivos D3D11.4 usa ID3D11Fence + evento Win32 para acordar quando o trabalho termina; há fallback por D3D11_QUERY_EVENT com polling de 2 ms durante espera.
 - Corrigido acesso fora do array em GpuFrameGate::pendingCount().
 - O callback WGC apenas sinaliza um evento; o contexto imediato D3D11 permanece na thread principal.
-- O painel separa idade/intervalo de captura, Captura, IA, Present e descartes por captura, GPU e Present. Present mede submissões aceitas, não scanout físico.
+- O painel separa idade/intervalo de captura, Captura, IA, Present, capturas substituídas, adiamentos GPU e recusas de Present. Present mede submissões aceitas, não scanout físico.
 
 LIMITES DA SINCRONIZAÇÃO
 - O VSync do AUA1 alinha a sobreposição ao monitor; não intercepta o Present interno do jogo e não controla sua fila.
