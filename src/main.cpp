@@ -262,7 +262,10 @@ public:
 
     bool tryBegin(ID3D11DeviceContext* context) {
         if (active_ >= 0) return false;
-        poll(context);
+        // Completion is polled by the instrumented render loop before this call.
+        // Avoid consuming a fence/query result here, where its wait latency would
+        // escape the gate-completion diagnostics.
+        (void)context;
         for (size_t n = 0; n < slots_.size(); ++n) {
             const size_t i = (next_ + n) % slots_.size();
             if (!slots_[i].pending) {
