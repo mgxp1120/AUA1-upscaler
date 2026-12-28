@@ -411,6 +411,9 @@ bool rebuildSwapChainRtv() {
 
 bool resizeSwapChainBuffer(UINT width, UINT height) {
     if (!chain || !ctx || !dev || width < 2 || height < 2) return false;
+    const UINT oldWidth = swapBufferWidth;
+    const UINT oldHeight = swapBufferHeight;
+
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
     rtv = nullptr;
     ctx->Flush();
@@ -421,7 +424,15 @@ bool resizeSwapChainBuffer(UINT width, UINT height) {
         (void)rebuildSwapChainRtv();
         return false;
     }
-    if (!rebuildSwapChainRtv()) return false;
+    if (!rebuildSwapChainRtv()) {
+        // If the new RTV cannot be created, restore the previous known-good
+        // back-buffer dimensions before returning control to the render loop.
+        rtv = nullptr;
+        const HRESULT rollback = chain->ResizeBuffers(0, oldWidth, oldHeight,
+            DXGI_FORMAT_UNKNOWN, swapChainFlags);
+        if (SUCCEEDED(rollback)) (void)rebuildSwapChainRtv();
+        return false;
+    }
 
     swapBufferWidth = width;
     swapBufferHeight = height;
