@@ -172,9 +172,8 @@ public:
 };
 
 // Bounds the number of AUA1 frames submitted to the GPU. WGC frames are drained
-// to the newest available frame, while this non-blocking event-query gate stops
-// the app from building an unbounded GPU command backlog when reconstruction is
-// slower than the game. It never waits for the GPU on the CPU thread.
+// to the newest available frame. Completion uses a D3D11.4 fence event when
+// available, with a non-blocking event-query fallback on older drivers.
 class GpuFrameGate {
     struct Slot {
         com_ptr<ID3D11Query> complete;
@@ -329,7 +328,7 @@ GpuFrameGate gpuFrameGate;
 aua1::OnlineLearner onlineLearner;
 LARGE_INTEGER qpcFrequency{};
 double captureAgeMs{}, captureIntervalMs{}, cpuSubmitMs{};
-int captureStaleDrops{}, gpuBusyDrops{}, presentBusyDrops{};
+int captureStaleDrops{}, gpuBusyDeferrals{}, presentBusyRefusals{};
 int64_t lastCaptureTime100ns{};
 constexpr UINT kLearnIntervalFrames = 120;
 struct LearningReadbackSlot {
@@ -372,7 +371,8 @@ bool swapSlotReady() {
     else if (!slotWaitSince) slotWaitSince = GetTickCount64();
     else if (GetTickCount64() - slotWaitSince > 250) {
         // Fail open once if a driver exposes a waitable object that never signals.
-        // Closing this handle disables only the pacing gate; Present stays non-blocking.
+        // Closing this handle disables only queue-depth pacing; Present still
+        // follows the selected monitor-VSync or immediate mode.
         CloseHandle(latencyHandle);
         latencyHandle = nullptr;
         slotHeld = true;
@@ -831,7 +831,7 @@ void start() {
     session.StartCapture();
     gotFrame = false; startTick = GetTickCount64();
     W = H = captures = processedFrames = shown = 0;
-    captureStaleDrops = gpuBusyDrops = presentBusyDrops = 0;
+    captureStaleDrops = gpuBusyDeferrals = presentBusyRefusals = 0;
     captureAgeMs = captureIntervalMs = cpuSubmitMs = 0.0;
     lastCaptureTime100ns = 0;
     outputInvalid = true;
@@ -1055,7 +1055,7 @@ bool present(bool cursorOn) {
     gpuFrameGate.submit(ctx.get());
     gpuProfiler.endFrame(ctx.get());
     if (presentHr == DXGI_ERROR_WAS_STILL_DRAWING) {
-        ++presentBusyDrops;
+        ++presentBusyRefusals;
         // The waitable-object signal was consumed before this rejected Present.
         // Release the local token so the next attempt waits for a fresh signal.
         slotHeld = false;
@@ -1151,8 +1151,8 @@ void tick() {
     showSystemCursor(false);
 
     if (pendingFrame || (W && (moved || dirty))) {
-        // If the GPU is still working on the previous AUA1 frame, discard this
-        // newest capture rather than building latency in an internal queue.
+        // If the previous AUA1 GPU frame is still in flight, keep only the
+        // newest pending WGC capture and wait for completion before submitting it.
         if (!swapSlotReady()) {
             if (moved) dirty = true; // o laco acorda quando o monitor liberar
         } else if (gpuFrameGate.tryBegin(ctx.get())) {
@@ -1183,7 +1183,7 @@ void tick() {
                 cpuSubmitMs = double(submitEnd.QuadPart - submitStart.QuadPart) *
                     1000.0 / double(qpcFrequency.QuadPart);
         } else {
-            if (pendingFrame) ++gpuBusyDrops; // quadro fica guardado e e tentado em 1 ms
+            if (pendingFrame) ++gpuBusyDeferrals; // captura pendente permanece guardada
             // Keep cursor/dirty state pending until a GPU slot becomes available.
             if (moved || dirty) dirty = true;
         }
@@ -1197,9 +1197,9 @@ void tick() {
         const wchar_t* names[]{L"Desligada", L"Leve", L"Alta"};
         wchar_t t[512];
         swprintf_s(t, 512,
-            L"Captura %.0f (intervalo %.1f ms, idade %.1f ms) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | fila GPU %u/1 | descartes captura %d / GPU %d / Present %d\nGPU ms (amostra 1/8): captura %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f | CPU envio %.2f ms | pior quadro %.0f ms",
+            L"Captura %.0f (intervalo %.1f ms, idade %.1f ms) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | fila GPU %u/1 | substituicoes %d / adiamentos GPU %d / recusas Present %d\nGPU ms (amostra 1/8): captura %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f | CPU envio %.2f ms | pior quadro %.0f ms",
             captureFps, captureIntervalMs, captureAgeMs, processFps, displayFps,
-            W, H, DW, DH, names[sel(aiBox)], gpuFrameGate.pendingCount(), captureStaleDrops, gpuBusyDrops, presentBusyDrops,
+            W, H, DW, DH, names[sel(aiBox)], gpuFrameGate.pendingCount(), captureStaleDrops, gpuBusyDeferrals, presentBusyRefusals,
             gpuProfiler.milliseconds(GpuStage::Capture), gpuProfiler.milliseconds(GpuStage::Motion),
             gpuProfiler.milliseconds(GpuStage::Neural), gpuProfiler.milliseconds(GpuStage::Composite),
             gpuProfiler.milliseconds(GpuStage::Presentation), cpuSubmitMs, worstShownMs);
