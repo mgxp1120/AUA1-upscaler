@@ -15,7 +15,7 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn("context->GetData(slot.complete.get()", self.main)
         self.assertIn("D3D11_ASYNC_GETDATA_DONOTFLUSH", self.main)
         self.assertIn("gpuFrameGate.tryBegin(ctx.get())", self.main)
-        self.assertIn("if (pendingFrame) ++gpuBusyDrops", self.main)
+        self.assertIn("if (pendingFrame) ++gpuBusyDeferrals", self.main)
         self.assertIn("WaitForSingleObjectEx(latencyHandle, 0, FALSE)", self.main)
 
     def test_overlay_presentation_is_nonblocking_and_latency_limited(self):
@@ -57,7 +57,7 @@ class FramePacingCompatibilityTests(unittest.TestCase):
 
     def test_capture_coalescing_drops_are_counted_separately(self):
         self.assertIn("if (pendingFrame) ++captureStaleDrops", self.main)
-        self.assertIn("descartes captura %d / GPU %d / Present %d", self.main)
+        self.assertIn("substituicoes %d / adiamentos GPU %d / recusas Present %d", self.main)
 
     def test_capture_timing_uses_wgc_compositor_timestamp(self):
         self.assertIn("frame.SystemRelativeTime().count()", self.main)
