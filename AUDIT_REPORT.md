@@ -35,3 +35,14 @@ O AUA1 usa Windows Graphics Capture. Ele recebe imagens do compositor, não os e
 O workflow Actions deve compilar em Windows com MSVC/FXC e rodar os testes automáticos. Isso comprova compilação e invariantes de código, não comportamento visual ou ganhos de FPS na RX 560. Não foi possível medir Watch Dogs 2/Subnautica, frametime real, tearing, VRAM ou latência final nesta sessão.
 
 No PC de destino, compare a mesma cena com VSync do monitor ligado/desligado, IA desligada/Leve/Alta e Temporal isolado. Registre frametime do jogo, Captura, IA, Present, idade, fila, capturas substituídas, adiamentos GPU e recusas Present. Só atribuir a melhora à correção depois desse teste.
+
+
+## Evidência da captura enviada após a revisão #51
+
+A captura enviada mostra no painel `intervalo 64,6 ms`, `IA 16/s`, `Present 16/s`, `CPU envio 0,44 ms`, enquanto os estágios GPU amostrados somam cerca de 2,5 ms. O overlay externo da mesma imagem indica o jogo perto de 59 FPS, GPU em torno de 98% e VRAM global próxima de 3,8/4,0 GB. Isso é compatível com a hipótese de que o pipeline WGC/DWM esteja recebendo imagens novas a aproximadamente 15,5 Hz enquanto o jogo continua submetendo mais frames, possivelmente sob pressão de GPU/memória. Não prova a causa: `Present/s` e `Captura` anteriores não eram suficientes para separar callback, lote de pool e nova imagem.
+
+O painel anterior chamava a contagem de objetos retirados do pool de “Captura”, embora vários objetos pudessem ser intermediários substituídos antes do processamento. Também congelava `idade` no valor medido no instante do processamento. A telemetria nova separa callbacks WGC/s, frames drenados do pool/s, cadência estimada por timestamp, IA/s, Present/s, idade atualizada continuamente, tempo CPU da chamada Present e uso/budget local de memória atribuído ao processo AUA1.
+
+O orçamento consultado via DXGI é **por processo**; não deve ser interpretado como a VRAM total do jogo ou da máquina. O tempo GPU por etapa também cobre apenas os comandos do AUA1, não o uso global da GPU. Para sustentar a conclusão, precisamos comparar callbacks WGC, intervalo de timestamp, tempo Present e uso do AUA1 em uma execução real.
+
+Referências das APIs: `GraphicsCaptureSession.MinUpdateInterval` é uma configuração de intervalo mínimo, não uma taxa de captura garantida; `SystemRelativeTime` é o timestamp QPC do compositor. `IDXGIAdapter3::QueryVideoMemoryInfo` retorna uso e orçamento do processo, e a documentação avisa que exceder o orçamento pode causar stutter/paging.
