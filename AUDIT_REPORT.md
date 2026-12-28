@@ -34,4 +34,4 @@ O AUA1 usa Windows Graphics Capture. Ele recebe imagens do compositor, não os e
 
 O workflow Actions deve compilar em Windows com MSVC/FXC e rodar os testes automáticos. Isso comprova compilação e invariantes de código, não comportamento visual ou ganhos de FPS na RX 560. Não foi possível medir Watch Dogs 2/Subnautica, frametime real, tearing, VRAM ou latência final nesta sessão.
 
-No PC de destino, compare a mesma cena com VSync do monitor ligado/desligado, IA desligada/Leve/Alta e Temporal isolado. Registre frametime do jogo, Captura, IA, Present, idade, fila e descartes. Só atribuir a melhora à correção depois desse teste.
+No PC de destino, compare a mesma cena com VSync do monitor ligado/desligado, IA desligada/Leve/Alta e Temporal isolado. Registre frametime do jogo, Captura, IA, Present, idade, fila, capturas substituídas, adiamentos GPU e recusas Present. Só atribuir a melhora à correção depois desse teste.
