@@ -30,7 +30,7 @@ IA E TREINAMENTO
 VALIDAÇÃO
 - GitHub Actions compila em Windows com MSVC/FXC e executa os testes Python.
 - Build CI aprovado não comprova FPS, tearing, latência ou qualidade no PC de destino.
-- Compare uma mesma cena com VSync do monitor ligado/desligado; IA desligada, Leve e Alta; Temporal isolado. Registre frametime do jogo, Captura, IA, Present, idade, fila e descartes.
+- Compare uma mesma cena com VSync do monitor ligado/desligado; IA desligada, Leve e Alta; Temporal isolado. Registre frametime do jogo, Captura, IA, Present, idade, fila, capturas substituídas, adiamentos GPU e recusas Present.
 
 MACHINE LEARNING ONLINE (OPCIONAL / BETA)
 - Marque “Machine Learning online (beta)” antes de iniciar para ativar o aprendizado.
