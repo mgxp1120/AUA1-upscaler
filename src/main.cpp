@@ -430,7 +430,9 @@ bool swapSlotReady() {
     if (WaitForSingleObjectEx(latencyHandle, 0, FALSE) == WAIT_OBJECT_0) recordSwapSlotAcquired();
     else if (!slotWaitSince) {
         slotWaitSince = GetTickCount64();
-        QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&swapWaitStartQpc));
+        LARGE_INTEGER waitStart{};
+        QueryPerformanceCounter(&waitStart);
+        swapWaitStartQpc = waitStart.QuadPart;
         ++swapWaitMisses;
     } else if (GetTickCount64() - slotWaitSince > 250) {
         ++swapWaitTimeouts;
@@ -440,7 +442,6 @@ bool swapSlotReady() {
         // follows the selected monitor-VSync or immediate mode.
         CloseHandle(latencyHandle);
         latencyHandle = nullptr;
-        recordSwapSlotAcquired();
     }
     return slotHeld;
 }
@@ -503,7 +504,9 @@ void applyPendingOutputScale() {
         if (ready != WAIT_OBJECT_0) {
             if (!slotWaitSince) {
                 slotWaitSince = GetTickCount64();
-                QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&swapWaitStartQpc));
+                LARGE_INTEGER waitStart{};
+            QueryPerformanceCounter(&waitStart);
+            swapWaitStartQpc = waitStart.QuadPart;
                 ++swapWaitMisses;
             }
             return;
@@ -881,6 +884,10 @@ void stop() {
     adaptiveOutputLevel = outputStableWindows = 0;
     pendingOutputLevel = -1;
     outputScaleResizeFailed = false;
+    gpuSubmitQpc = swapWaitStartQpc = 0;
+    gpuCompletionLastMs = gpuCompletionPeakMs = swapWaitLastMs = swapWaitPeakMs = 0.0;
+    gpuCompletionSamples = swapWaitMisses = swapWaitTimeouts = 0;
+    loopTicks = frameWakeCount = latencyWakeCount = gpuWakeCount = timeoutWakeCount = 0;
     ClipCursor(nullptr);
     showSystemCursor(true);
     if (overlay) DestroyWindow(overlay);
@@ -1032,6 +1039,10 @@ void start() {
     frameArrivalCallbacks.store(0, std::memory_order_relaxed);
     adaptiveSharpnessBypass = false;
     sharpnessStableWindows = 0;
+    gpuSubmitQpc = swapWaitStartQpc = 0;
+    gpuCompletionLastMs = gpuCompletionPeakMs = swapWaitLastMs = swapWaitPeakMs = 0.0;
+    gpuCompletionSamples = swapWaitMisses = swapWaitTimeouts = 0;
+    loopTicks = frameWakeCount = latencyWakeCount = gpuWakeCount = timeoutWakeCount = 0;
     captureAgeMs = captureIntervalMs = cpuSubmitMs = presentCpuMs = 0.0;
     lastCaptureTime100ns = 0;
     lastCaptureQpc = 0;
@@ -1464,9 +1475,10 @@ void tick() {
         updateProcessVideoMemory();
         pollGpuFrameGate();
         const unsigned gpuPending = gpuFrameGate.pendingCount();
-        wchar_t t[512];
-        swprintf_s(t, 512,
-            L"WGC eventos %.0f/s | pool %.0f/s | novos ~%.1f/s (%.1f ms, idade %.1f) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | WGC MinUpdate %ls | saida auto %u%% | nitidez auto %ls | fila GPU %u/1 | substituicoes %d / adiamentos GPU %d / recusas Present %d\nGPU ms (amostra 1/8): cap %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f | CPU %.2f / Present %.2f ms | VRAM AUA1 proc %ls | pior %.0f ms",
+        const double activeSwapWaitMs = currentSwapWaitMs();
+        wchar_t t[768];
+        swprintf_s(t, 768,
+            L"WGC %.0f/s | pool %.0f/s | novos ~%.1f/s (%.1fms idade %.1fms) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | MinUpdate %ls | saida %u%% | nitidez %ls | fila %u/1 | substit %d / adiamentos GPU %d / recusas %d\nGPU1/8 cap %.2f mov %.2f IA %.2f comp %.2f desenho %.2f | CPU %.2f Present %.2f | gate %.1fms (p%.1f n%u) | slot %.1f+%.1fms x%u timeout%u | wake F%u L%u G%u T%u | VRAM %ls | pior %.0fms",
             callbackFps, poolFramesFps, timestampFps, captureIntervalMs, captureAgeMs, processFps, displayFps,
             W, H, DW, DH, names[sel(aiBox)], captureMinIntervalSet ? L"1ms" : L"padrao",
             kAdaptiveOutputPercent[adaptiveOutputLevel],
@@ -1475,6 +1487,9 @@ void tick() {
             gpuProfiler.milliseconds(GpuStage::Capture), gpuProfiler.milliseconds(GpuStage::Motion),
             gpuProfiler.milliseconds(GpuStage::Neural), gpuProfiler.milliseconds(GpuStage::Composite),
             gpuProfiler.milliseconds(GpuStage::Presentation), cpuSubmitMs, presentCpuMs,
+            gpuCompletionLastMs, gpuCompletionPeakMs, gpuCompletionSamples,
+            swapWaitLastMs, activeSwapWaitMs, swapWaitMisses, swapWaitTimeouts,
+            frameWakeCount, latencyWakeCount, gpuWakeCount, timeoutWakeCount,
             processLocalVramValid ? L"consultavel" : L"n/d", worstShownMs);
         if (processLocalVramValid) {
             wchar_t suffix[96]{};
@@ -1492,7 +1507,7 @@ void tick() {
             SetWindowTextW(learnStatus, L"ML online: desligado (aprendizado opcional)");
         }
         if (sel(fpsBox) == 1)
-            swprintf_s(t, 512, L"WGC novos ~%.1f/s | IA proc. %.0f/s | Present %.0f/s",
+            swprintf_s(t, 768, L"WGC novos ~%.1f/s | IA proc. %.0f/s | Present %.0f/s",
                 timestampFps, processFps, displayFps);
         if (sel(fpsBox) > 0) {
             drawHud(t);
@@ -1500,6 +1515,9 @@ void tick() {
         }
         captures = processedFrames = shown = 0;
         captureStaleDrops = gpuBusyDeferrals = presentBusyRefusals = 0;
+        gpuCompletionPeakMs = swapWaitPeakMs = 0.0;
+        gpuCompletionSamples = swapWaitMisses = swapWaitTimeouts = 0;
+        loopTicks = frameWakeCount = latencyWakeCount = gpuWakeCount = timeoutWakeCount = 0;
         worstShownMs = 0.0;
         tick0 = GetTickCount64();
     }
