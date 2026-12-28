@@ -77,7 +77,7 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn("void updateCaptureAge();", self.main)
         self.assertIn("void updateCaptureAge() {", self.main)
         self.assertIn("updateCaptureAge();", self.main)
-        self.assertIn("gpuFrameGate.poll(ctx.get());\n    updateCaptureAge();", self.main)
+        self.assertIn("gpuFrameGate.poll(ctx.get());\n    applyPendingOutputScale();\n    updateCaptureAge();", self.main)
 
     def test_owned_game_windows_keep_overlay_active(self):
         self.assertIn("GetAncestor(foreground, GA_ROOTOWNER) == game", self.main)
