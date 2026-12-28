@@ -335,6 +335,7 @@ com_ptr<IDXGIAdapter3> memoryAdapter;
 double processLocalVramMb{}, processLocalBudgetMb{};
 bool processLocalVramValid{};
 int64_t lastCaptureTime100ns{};
+LONGLONG lastCaptureQpc{};
 constexpr UINT kLearnIntervalFrames = 120;
 struct LearningReadbackSlot {
     com_ptr<ID3D11Texture2D> staging;
@@ -431,13 +432,19 @@ void updateCaptureTiming(cap::Direct3D11CaptureFrame const& frame) {
     }
     lastCaptureTime100ns = timestamp100ns;
 
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
     // WinRT TimeSpan uses 100 ns units; SystemRelativeTime is the compositor's QPC time.
     const long double frameQpc = static_cast<long double>(timestamp100ns) *
         static_cast<long double>(qpcFrequency.QuadPart) / 10000000.0L;
-    const long double delta = static_cast<long double>(now.QuadPart) - frameQpc;
-    captureAgeMs = std::clamp(double(delta * 1000.0L / qpcFrequency.QuadPart), 0.0, 10000.0);
+    lastCaptureQpc = static_cast<LONGLONG>(frameQpc);
+    updateCaptureAge();
+}
+
+void updateCaptureAge() {
+    if (!lastCaptureQpc || qpcFrequency.QuadPart <= 0) return;
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    const LONGLONG delta = std::max<LONGLONG>(0, now.QuadPart - lastCaptureQpc);
+    captureAgeMs = std::clamp(double(delta) * 1000.0 / double(qpcFrequency.QuadPart), 0.0, 10000.0);
 }
 
 bool isSelectedGameForeground() {
@@ -863,6 +870,8 @@ void start() {
     captureStaleDrops = gpuBusyDeferrals = presentBusyRefusals = 0;
     captureAgeMs = captureIntervalMs = cpuSubmitMs = 0.0;
     lastCaptureTime100ns = 0;
+    lastCaptureQpc = 0;
+    captureAgeMs = captureIntervalMs = 0.0;
     outputInvalid = true;
     hidden = false;
     captureHistoryReady = historyValid = false;
@@ -1137,6 +1146,7 @@ void drawHud(const wchar_t* text) {
 void tick() {
     gpuProfiler.poll(ctx.get());
     gpuFrameGate.poll(ctx.get());
+    updateCaptureAge();
     pollLearningReadbacks();
     if (!IsWindow(game)) return stop();
     if (!isSelectedGameForeground()) {
