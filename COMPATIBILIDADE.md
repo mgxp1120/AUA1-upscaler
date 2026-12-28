@@ -42,6 +42,20 @@ O estágio de desenho final inclui o pixel shader de saída em toda a resoluçã
 
 Se o tempo do estágio de desenho chegar a 6 ms, houver pelo menos quatro adiamentos GPU na janela de 500 ms ou a idade do frame ultrapassar 55 ms, o AUA1 zera temporariamente apenas a nitidez adicional. A IA Leve/Alta e o resíduo neural não são desligados. O painel indica “nitidez auto reduzida”. O restauro ocorre depois de seis janelas consecutivas com desenho até 3,5 ms, até um adiamento GPU e idade até 45 ms.
 
+## Resolução adaptativa do backbuffer de saída
+
+A resolução adaptativa altera somente o tamanho do backbuffer DXGI do overlay. O tamanho lógico da captura, as convoluções Leve/Alta e as texturas de histórico hist[0/1] permanecem inalterados. A viewport principal e as viewports do cursor/HUD são escaladas pelo mesmo fator; o pixel shader amostra o histórico por UV normalizada; DXGI_SCALING_STRETCH amplia o backbuffer para o HWND de tamanho monitor.
+
+| Estado | Backbuffer em 1920×1080 | Área de pixels de saída |
+|---|---:|---:|
+| 100% | 1920×1080 | 100% |
+| 85% | 1632×918 | ~72% |
+| 70% | 1344×756 | ~49% |
+
+A redução só é solicitada quando desenho GPU >= 8 ms, adiamentos GPU >= 8 na janela de 500 ms ou idade da captura >= 60 ms. Uma etapa é aplicada por vez após a conclusão do fence e quando o waitable object da swap chain estiver disponível (quando suportado). A recuperação exige oito janelas consecutivas com desenho GPU <= 5,5 ms, até um adiamento GPU e idade <= 40 ms, também uma etapa por vez.
+
+A redução do backbuffer não reduz a resolução de entrada do jogo nem a resolução de inferência neural. Ela reduz o número de pixels do último desenho do overlay, e pode suavizar detalhes finos; 70% tem maior impacto visual que 85%. O status saida auto indica o modo atual. Se ResizeBuffers ou a criação da RTV falhar, o código tenta reconstruir a RTV antiga ou fazer rollback às dimensões anteriores e desativa novas tentativas automáticas.
+
 ## Diagnóstico do painel
 
 | Campo | Interpretação |
