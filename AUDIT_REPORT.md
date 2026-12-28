@@ -55,3 +55,18 @@ A captura de tela do usuário mostra intervalo WGC de 64,6 ms, IA 16/s, Present 
 A versão anterior do painel misturava o total de objetos drenados do frame pool com a cadência de imagens novas, e calculava idade apenas no instante do processamento. Isso podia mostrar `Captura 32` mesmo com intervalo de 64,6 ms (~15,5 novas/s) e deixar `idade 0,0` congelada. A telemetria nova separa callbacks WGC/s, objetos drenados do pool/s, cadência de origem por timestamps coletados em cada objeto antes da substituição, idade atualizada em tempo real, tempo CPU da chamada Present e uso/orçamento local de VRAM atribuído ao processo AUA1.
 
 O dado `VRAM AUA1 proc` é uso e orçamento do processo, não a ocupação total de VRAM da máquina. Os tempos GPU em `GPU ms` também pertencem apenas ao AUA1; não incluem o jogo nem o compositor. Essa distinção impede concluir que a IA custa 2,5 ms no total da GPU.
+
+
+## Análise da captura em cena com vegetação
+
+A captura enviada mostra WGC eventos 29/s, pool 29/s, novos ~34,3/s, IA 20/s, Present 20/s, fila 1/1, 18 adiamentos GPU, cinco substituições, IA 0,96 ms, composição 0,35 ms, desenho 12,49 ms, CPU 0,43 ms, Present CPU 0,05 ms e uso local atribuído ao processo AUA1 de 61/3464 MB. Isso aponta para pressão no estágio GPU de desenho/apresentação, não para o custo da convolução neural: Leve está medido abaixo de 1 ms, enquanto o bloco de desenho supera 12 ms. A VRAM atribuída ao próprio AUA1 está muito abaixo do orçamento DXGI reportado; a telemetria não mostra que o AUA1 tenha esgotado seu orçamento local. O contador global de GPU/memória mostrado pela ferramenta externa é outro valor.
+
+O shader final ps_sharp foi inspecionado. No caminho neural, mesmo quando sharp era zero, carregava o pixel central e quatro vizinhos em resolução de saída, calculava min/max e só então multiplicava a correção pela nitidez. Esse trabalho era desnecessário quando nitidez estava desligada. Com nitidez ativa, as leituras eram repetidas em toda a imagem 1920×1080. O jogo e o AUA1 compartilham a GPU, então a vegetação, que aumenta a carga de renderização do jogo, pode tornar esse custo extra mais visível.
+
+A correção adiciona retorno antecipado no shader quando sharp efetivo é zero, eliminando as quatro leituras vizinhas. Também foi introduzido bypass adaptativo da nitidez adicional: aciona se desenho GPU >= 6 ms, pelo menos quatro adiamentos GPU na janela de diagnóstico ou idade da captura >= 55 ms; mantém a IA e seus pesos ativos; restaura após seis janelas consecutivas com desenho <= 3,5 ms, até um adiamento GPU e idade <= 45 ms. O painel mostra o estado. Isso reduz somente sharpening, não altera a rede de reconstrução.
+
+### Interpretação e limites
+
+O tempo de Present da CPU é 0,05 ms, então a evidência não aponta para uma chamada DXGI bloqueando a thread CPU. O valor desenho 12,49 ms é o intervalo GPU entre os timestamps que delimitam os comandos de desenho do overlay. Como timestamp queries medem o relógio da GPU e o aplicativo compartilha a GPU com o jogo, esse intervalo pode aumentar por concorrência e preempção de outro trabalho GPU; não é um benchmark isolado do pixel shader. A API de timestamp requer o par de timestamps e o resultado disjoint para conversão confiável. <cite> </cite>
+
+WGC recebe cerca de 29 eventos por segundo nesta captura e MinUpdate aparece como padrão. A propriedade GraphicsCaptureSession.MinUpdateInterval só está documentada para builds Windows 26100/28000; em versões sem essa interface, o aplicativo não consegue solicitar o intervalo menor por esse caminho. A frequência observada não prova que WGC seja a única causa. <cite> </cite>
