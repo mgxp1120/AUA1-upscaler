@@ -419,6 +419,8 @@ void updateProcessVideoMemory() {
     }
 }
 
+void updateCaptureAge();
+
 void updateCaptureTiming(cap::Direct3D11CaptureFrame const& frame) {
     const int64_t timestamp100ns = frame.SystemRelativeTime().count();
     if (timestamp100ns <= 0 || qpcFrequency.QuadPart <= 0) return;
