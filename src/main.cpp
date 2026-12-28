@@ -14,6 +14,7 @@
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include <algorithm>
+#include <cmath>
 #include <array>
 #include <chrono>
 #include <cstddef>
