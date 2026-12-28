@@ -10,19 +10,33 @@ Quando IA e Temporal estão desligados, o aplicativo usa o caminho direto de pix
 
 ## Compatibilidade e cadência (revisão atual)
 
-- O overlay não força um VSync separado. Usa `Present(0, DXGI_PRESENT_DO_NOT_WAIT)` e não bloqueia a thread principal esperando a GPU; `DXGI_ERROR_WAS_STILL_DRAWING` é tratado como frame descartado.
-- Quando suportado pelo driver, a swap chain flip-model usa `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` e limite de latência de 1 frame. Se a criação com esse sinalizador falhar, o aplicativo tenta a swap chain sem ele.
-- Um gate de uma consulta `D3D11_QUERY_EVENT` limita a um único frame pendente o trabalho do AUA1 na GPU. Quando a GPU está atrasada, o app descarta capturas novas em vez de enfileirar quadros antigos. Isso prioriza baixa latência e cadência previsível; em uma GPU lenta, a taxa de frames processados pode ficar abaixo da taxa de captura.
-- O painel mostra intervalo dos frames do compositor, idade da captura, fila GPU ocupada, descartes por captura substituída/pressão GPU/Present e tempo CPU de submissão. O contador `Present` conta submissões aceitas, não mede quantos quadros o monitor realmente exibiu.
-- A leitura de timestamp usa `Direct3D11CaptureFrame.SystemRelativeTime`; a captura continua baseada em Windows Graphics Capture (WGC). A detecção de foco também aceita popups/janelas do mesmo processo do jogo.
-- Como a frame pool usa `CreateFreeThreaded`, o contexto imediato D3D11 agora ativa `ID3D11Multithread::SetMultithreadProtected(TRUE)` antes do compartilhamento com WGC. O loop espera o evento de captura ou mensagens da UI (watchdog de 50 ms), e o profiler GPU amostra 1 em cada 4 frames.
-- A interface mostra o aviso **“⚠️ Recomendado: ativar o VSync dentro do jogo.”** O overlay não altera o VSync do jogo.
+- A opção **VSync do monitor** usa `Present(1, 0)` para sincronizar o overlay ao próximo VBlank. Desativada, a apresentação volta para `Present(0, DXGI_PRESENT_DO_NOT_WAIT)`, imediata e não bloqueante. Isso sincroniza o overlay com o monitor, **não com o Present interno do jogo**.
+- Quando suportada, a swap chain usa `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` e `SetMaximumFrameLatency(1)` para limitar o número de apresentações enfileiradas. Esse objeto controla a profundidade da fila; não substitui o VSync de `Present`.
+- O gate GPU mantém no máximo um trabalho de renderização em voo e atualiza o estado de conclusão mesmo quando não há uma captura nova pendente. Em dispositivos/driver D3D11.4, `ID3D11Fence` + evento Win32 acordam o loop quando a GPU termina. Se a interface de fence não estiver disponível, o AUA1 usa `D3D11_QUERY_EVENT` e consulta em intervalos curtos (2 ms somente enquanto há trabalho esperando).
+- WGC continua a entregar imagens do compositor. O aplicativo mede `SystemRelativeTime`, processa a captura mais recente e descarta capturas antigas quando necessário; não injeta código no jogo nem recebe os timestamps do `Present` do motor. Em cenas com FPS do jogo diferente do refresh do monitor, alguns refreshes podem repetir a imagem mais recente.
+- O painel separa eventos `FrameArrived`, frames drenados do pool, estimativa de frames novos por timestamp, idade atualizada continuamente, IA e Present. A contagem do pool pode incluir capturas intermediárias substituídas. `Present/s` significa chamadas aceitas pela swap chain, não scanouts físicos nem quadros únicos do jogo.
+- O callback da captura apenas sinaliza `frameEvent`. As chamadas ao contexto imediato D3D11 permanecem na thread principal; não há `ID3D11Multithread` forçado em cada chamada. O profiler é amostrado em 1 de cada 8 frames.
+
+
+## Nitidez adaptativa sob pressão de GPU
+
+O shader final de saída da reconstrução neural usa uma amostra central da textura composta e, quando a nitidez está ativa, quatro leituras adicionais de vizinhança em resolução de saída. O caminho IA/Temporal agora retorna imediatamente após a amostra central quando a nitidez efetiva é zero, evitando essas quatro leituras e os cálculos de min/max.
+
+O AUA1 reduz automaticamente apenas a nitidez extra quando o tempo GPU do estágio de desenho chega a 6 ms, há pelo menos quatro adiamentos da fila GPU na janela de medição ou a idade da captura passa de 55 ms. A rede neural, os pesos e o resíduo reconstruído continuam ativos. O estado aparece como “nitidez auto reduzida” no painel. A nitidez só volta ao valor selecionado após seis janelas consecutivas com desenho GPU até 3,5 ms, no máximo um adiamento e idade de captura até 45 ms. Essa histerese evita alternância rápida entre estados.
+
+## Resolução adaptativa da saída DXGI
+
+Sob pressão sustentada da GPU, o AUA1 pode reduzir apenas a resolução do backbuffer da sobreposição para 85% ou 70% do tamanho do monitor. A captura WGC, os passes convolucionais e o histórico neural continuam na resolução lógica original; o DXGI estica a imagem final para preencher a janela de overlay, usando DXGI_SCALING_STRETCH. Assim, 85% reduz a área de rasterização final para cerca de 72% da área nativa; 70% reduz para 49%.
+
+O controlador entra em modo econômico quando o estágio GPU de desenho atinge 8 ms, quando há pelo menos oito adiamentos GPU na janela de medição ou quando a idade da captura chega a 60 ms. Ele desce uma etapa por vez (100 → 85 → 70%). Para recuperar a resolução, exige oito janelas consecutivas com desenho até 5,5 ms, no máximo um adiamento e idade até 40 ms; sobe uma etapa por vez. O painel mostra saida auto 100/85/70%.
+
+Reduzir o backbuffer não reduz o custo da captura nem da rede neural. É um compromisso de qualidade da saída: 85% pode suavizar um pouco a imagem; 70% pode suavizar mais, embora a textura neural original permaneça em resolução lógica alta. Se o driver não aceitar a alteração, o AUA1 mantém o tamanho anterior, tenta recuperar a RTV e desativa novas tentativas automáticas nesta sessão. A aplicação não altera os pesos da IA.
 
 ## Limites de compatibilidade
 
 Use o jogo em **janela** ou **janela sem bordas**. Tela cheia exclusiva pode não ser capturável pelo WGC; conteúdo protegido, certos anti-cheats, janelas elevadas com permissões diferentes e caminhos específicos do driver também podem bloquear ou limitar a captura. Portanto, compatibilidade com literalmente qualquer jogo não pode ser garantida por uma captura externa por janela. Se o jogo não expuser frames à API de captura, o AUA1 precisa de outro método de integração, não de mais ajustes de VSync.
 
-O gate GPU não torna a IA mais rápida: ele evita que atraso vire uma fila longa. Com IA Alta em uma RX 560, se o painel mostrar descartes GPU frequentes, o processamento está acima do orçamento de tempo disponível; use Leve, diminua a resolução interna do jogo ou desligue Temporal/ML durante o diagnóstico.
+O gate GPU não torna a IA mais rápida: ele evita que atraso vire uma fila longa. Com IA Alta em uma RX 560, se o painel mostrar adiamentos GPU frequentes, o processamento está acima do orçamento de tempo disponível; use Leve, diminua a resolução interna do jogo ou desligue Temporal/ML durante o diagnóstico.
 
 ## Compilar
 
@@ -41,7 +55,7 @@ Também é possível enviar o repositório ao GitHub e baixar o artefato `AUA1` 
 2. Abra `AUA1.exe`, selecione a janela e clique em **Iniciar**.
 3. `Ctrl+Alt+A` alterna o modo de IA. `Ctrl+Alt+S` encerra a captura.
 4. Para testar o aprendizado, marque **Machine Learning online (beta)** antes de iniciar. Use IA Leve ou Alta para que os controles aprendidos afetem a reconstrução; o controle temporal só tem efeito quando Temporal também está ativado.
-5. Para a cadência mais consistente, ative o VSync nas opções do próprio jogo quando isso funcionar bem com seu monitor. O AUA1 não aplica uma segunda sincronização no overlay.
+5. Deixe **VSync do monitor** ativado no AUA1 (padrão) para sincronizar a sobreposição ao refresh do monitor. Isso não altera o limitador de FPS nem controla a fila interna de renderização do jogo.
 
 O modo Temporal é opcional e consome GPU adicional. Em GPUs modestas, compare com ele desligado antes de ativá-lo.
 
@@ -87,9 +101,6 @@ O ajuste local foi feito em CPU usando 20 imagens fotográficas/texturais de `sc
 O fluxo de treino usa referências HR, degradações variadas e validação separada. Isso segue princípios gerais usados em super-resolução moderna. Uma integração nativa como DLSS também pode receber vetores de movimento reais, jitter subpixel, histórico de frames e outras informações internas do motor; um overlay externo que captura apenas a janela não tem acesso garantido a esses dados. O AUA1 estima movimento a partir dos pixels capturados, então não é uma implementação equivalente ao DLSS. Referências técnicas: [NVIDIA — DLSS 2.0 Under the Hood](https://www.nvidia.com/en-us/geforce/news/dlss2-ai-game-performance/), [NVIDIA — How DLSS works](https://www.nvidia.com/en-us/geforce/technologies/dlss/), [ICCV — Efficient Neural Supersampling on a Novel Gaming Dataset](https://openaccess.thecvf.com/content/ICCV2023/papers/Mercier_Efficient_Neural_Supersampling_on_a_Novel_Gaming_Dataset_ICCV_2023_paper.pdf).
 
 
-- Como a captura usa `CreateFreeThreaded`, o contexto imediato D3D11 recebe `ID3D11Multithread::SetMultithreadProtected(TRUE)` antes de ser compartilhado com o Windows Graphics Capture. O custo extra de proteção é intencional para evitar acessos concorrentes sem sincronização.
-- O loop principal aguarda o evento de frame WGC e mensagens da interface, com watchdog de 50 ms para foco, em vez de ficar repetindo espera de 4 ms. O profiling GPU é amostrado em 1 de cada 4 frames.
-
 ## Limitações conhecidas
 
 - A rede embarcada reconstrói resíduos de luminância; mira e HUD recebem maior atenção no treinamento por padrões locais sintéticos, mas ela não é uma rede de segmentação ou classificação semântica de HUD/personagens/cenários.
@@ -101,3 +112,7 @@ O fluxo de treino usa referências HR, degradações variadas e validação sepa
 ## Validação
 
 A validação automática do GitHub Actions compila os shaders com FXC e o executável com MSVC em Windows. Este pacote teve testes Python locais e round-trip de exportação HLSL dos dois modelos. O build Windows/FXC, a renderização DXGI e os testes de FPS precisam ser confirmados no runner Windows e no PC de destino; este ambiente não dispõe de MSVC/FXC nem de sessão DXGI.
+
+## Diagnóstico da espera GPU × DXGI
+
+O painel também separa o tempo de conclusão do gate GPU e a espera do frame-latency waitable object da swap chain. `gate` mede o intervalo entre a submissão do trabalho do AUA1 e a observação de que a GPU concluiu a query/fence; inclui escalonamento e contenção da GPU compartilhada, não somente tempo de execução dos shaders. `slot` mede quanto o AUA1 aguarda o objeto de latência liberar o próximo quadro. `wake F/L/G/T` conta despertares do loop por evento de captura WGC, objeto de latência DXGI, evento de conclusão do fence e timeout. Isso permite distinguir espera de captura, fila GPU e sincronização do overlay; os contadores são janelas de diagnóstico e não são FPS do jogo.

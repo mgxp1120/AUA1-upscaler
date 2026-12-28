@@ -1,50 +1,40 @@
-AUA1 — pacote de evolução e validação
+AUA1 — sincronização e validação
 
 COMPILAÇÃO
 1. Use Windows 10 2004+ com Visual Studio 2022, MSVC, Windows SDK (FXC) e CMake 3.20+.
-2. Na raiz do repositório, execute:
+2. Na raiz do repositório:
      cmake -B out -A x64 -DCMAKE_BUILD_TYPE=Release
      cmake --build out --config Release --parallel
-3. Ou envie o repositório ao GitHub e baixe o artefato AUA1 no workflow Actions/build.
+3. Ou envie o repositório ao GitHub e baixe o artefato AUA1 do workflow Actions/build.
 
-ALTERAÇÕES INCLUÍDAS
-- O overlay não força VSync próprio. Apresenta com `Present(0, DXGI_PRESENT_DO_NOT_WAIT)` e não bloqueia quando o DXGI está ocupado.
-- Aviso na interface: "⚠️ Recomendado: ativar o VSync dentro do jogo." O AUA1 não altera o VSync do jogo.
-- Swap chain flip-model com limite de latência de 1 frame quando suportado, mais fallback sem o sinalizador opcional.
-- Gate de uma consulta GPU não bloqueante; se a GPU atrasar, o AUA1 descarta capturas em vez de acumular frames velhos.
-- Diagnóstico de intervalo/idade da captura WGC, fila GPU, descartes por captura substituída/GPU/Present, CPU de submissão e timestamps GPU por etapa (amostragem 1/4).
-- Contexto imediato D3D11 protegido para o frame pool `CreateFreeThreaded`; loop orientado ao evento WGC/mensagens, com watchdog de foco de 50 ms.
-- Tema escuro/claro e persistência de configurações em %LOCALAPPDATA%\AUA1\settings.ini.
-- Busca mais robusta do FXC no CMake.
-- Fine-tuning dos pesos Leve/Alta, mantendo os formatos e a topologia HLSL existentes.
-- Treinador Alta corrigido para corresponder à normalização de entrada real do shader `cs_h1` (`[-1, 1]`).
-- Proteção heurística de contornos finos/HUD-like na composição.
-- tools/train_advanced.py: treinamento com degradações variadas, HUD sintético supervisionado e miras centrais (círculos, cruzes, gaps e pontos), com amostragem focada em HUD.
-- tools/fetch_reference_dataset.py: download opcional de referências abertas em 1080p, 1440p e alta resolução, com manifesto de atribuição/licença.
+ALTERAÇÕES DE SINCRONIZAÇÃO
+- O checkbox chama-se “VSync do monitor”. Ligado, o overlay usa Present(1, 0) para sincronizar com o VBlank. Desligado, usa Present(0, DXGI_PRESENT_DO_NOT_WAIT), modo imediato não bloqueante.
+- O waitable object da swap chain e SetMaximumFrameLatency(1) limitam a profundidade da fila; não são a sincronização de VBlank.
+- O gate GPU mantém um único trabalho em voo. Em dispositivos D3D11.4 usa ID3D11Fence + evento Win32 para acordar quando o trabalho termina; há fallback por D3D11_QUERY_EVENT com polling de 2 ms durante espera.
+- Corrigido acesso fora do array em GpuFrameGate::pendingCount().
+- O callback WGC apenas sinaliza um evento; o contexto imediato D3D11 permanece na thread principal.
+- O painel separa idade/intervalo de captura, Captura, IA, Present, capturas substituídas, adiamentos GPU e recusas de Present. Present mede submissões aceitas, não scanout físico.
 
-PESOS
-- src/weights.hlsli e src/weights_hq.hlsli incluem fine-tuning interno promovido após melhora na validação sintética/fotográfica. Backups e relatórios ficam em artifacts/.
-- Resultados internos finais: Leve +1,644 dB ponderado (proxy HUD +1,863 dB; PSNR geral +0,498 dB); Alta +0,106 dB ponderado (proxy HUD +0,130 dB; PSNR geral +0,028 dB). Não são benchmarks de jogos.
-- A rede continua operando em luminância. HUD é priorizado por perda sintética/heurística de contorno, não por classificador semântico.
+LIMITES DA SINCRONIZAÇÃO
+- O VSync do AUA1 alinha a sobreposição ao monitor; não intercepta o Present interno do jogo e não controla sua fila.
+- WGC entrega imagens do compositor. Se FPS do jogo e refresh do monitor não tiverem cadência divisível, alguns refreshes podem repetir a captura mais recente.
+- Captura em janela ou janela sem bordas é recomendada. Tela cheia exclusiva, conteúdo protegido, certos anti-cheats e diferenças de privilégios podem bloquear WGC.
+- A sincronização não garante melhoria de FPS. Compare frametime do jogo e a idade/intervalo de captura no PC de destino.
 
-TREINO OPCIONAL NO PC
-1. python -m pip install numpy pillow scikit-image torch
-2. python tools/fetch_reference_dataset.py
-3. Adicione screenshots HR de outras cenas/jogos em training_data/external.
-4. python tools/train_advanced.py --dataset training_data/external --model both --steps 2500 --samples-per-image 5000 --batch-size 128 --device auto --promote
+IA E TREINAMENTO
+- As topologias e pesos Leve/Alta foram preservados nesta revisão de sincronização.
+- ML online adapta parâmetros de composição com estatísticas/pseudo-rótulos; não retreina os pesos convolucionais.
+- Os conjuntos internos incluem imagens de demonstração e HUD sintético, não screenshots reais de gameplay. Métricas PSNR não são benchmarks de jogos.
+- Ferramentas de treino: tools/train_advanced.py, tools/train_game_dataset.py e tools/train_numpy.py. Pesos candidatos devem ser validados antes de promover.
 
-VALIDAÇÃO PENDENTE
-- Este ambiente não dispõe de MSVC, Windows SDK/FXC ou uma sessão DXGI real.
-- A compilação final precisa ser verificada no GitHub Actions Windows.
-- WGC não garante captura de todos os jogos: tela cheia exclusiva, conteúdo protegido, alguns anti-cheats e diferenças de privilégios podem impedir a captura. O pacote não pode prometer compatibilidade universal.
-- O treino com screenshots reais de jogos, FPS, frame pacing, qualidade visual, temporal e VRAM precisam ser medidos no PC/jogo de destino. O ambiente desta edição não conseguiu baixar as referências externas; o downloader incluído faz essa etapa no PC com internet.
-- Não foram declarados ganhos de FPS ou qualidade que não tenham sido medidos.
-
+VALIDAÇÃO
+- GitHub Actions compila em Windows com MSVC/FXC e executa os testes Python.
+- Build CI aprovado não comprova FPS, tearing, latência ou qualidade no PC de destino.
+- Compare uma mesma cena com VSync do monitor ligado/desligado; IA desligada, Leve e Alta; Temporal isolado. Registre frametime do jogo, Captura, IA, Present, idade, fila, capturas substituídas, adiamentos GPU e recusas Present.
 
 MACHINE LEARNING ONLINE (OPCIONAL / BETA)
-- Marque "Machine Learning online (beta)" antes de iniciar o jogo para ativar o aprendizado adaptativo. A opção fica desmarcada por padrão. Para ver efeito na imagem, use IA Leve ou Alta; a parte temporal só atua com Temporal ativado.
-- O AUA1 coleta somente uma observação 32x32 a cada 120 frames; a cópia para CPU é assíncrona, limitada a três slots, e o aprendizado roda em thread separada. Se não houver slot livre, a amostra é ignorada.
-- O adaptador aprende um perfil do executável e ajusta gradualmente ganho neural, proteção HUD-like, confiança temporal e limite do resíduo.
-- Perfis persistentes ficam em %LOCALAPPDATA%\AUA1\profiles. Desmarcar a caixa encerra o aprendizado.
-- Limite: não há imagem nativa de referência fornecida pelo jogo. O beta usa pseudo-rótulos derivados de textura/movimento/contornos; não atualiza os pesos convolucionais Leve/Alta e não garante melhora objetiva em todos os jogos. HUD-like é heurístico, não detecção semântica.
-- O custo real de FPS/GPU ainda precisa ser medido no PC de destino.
+- Marque “Machine Learning online (beta)” antes de iniciar para ativar o aprendizado.
+- O app coleta uma observação 32×32 a cada 120 frames; a cópia é assíncrona, limitada a três slots e processada numa thread separada.
+- O adaptador ajusta ganho neural, proteção HUD-like, confiança temporal e limite do resíduo; não altera os pesos Leve/Alta.
+- Perfis persistentes ficam em %LOCALAPPDATA%\AUA1\profiles. A amostragem pode ser descartada se não houver slot livre.
+- O adaptador usa pseudo-rótulos visuais; não garante melhoria em todo jogo.

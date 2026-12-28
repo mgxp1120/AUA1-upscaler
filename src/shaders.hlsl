@@ -4,6 +4,7 @@
 cbuffer C : register(b0) {
     uint2 src; uint2 outSize; float sharp; uint flags; float2 off;
     float neuralGain; float hudProtect; float temporalTrust; float residualLimit;
+    float2 drawScale; float2 reserved;
 };
 Texture2D<float4> Cur : register(t0);
 Texture2D<float4> Prev : register(t1);
@@ -124,6 +125,27 @@ groupshared float4 G0[100], G1[100];
         float residual = Res.SampleLevel(Lin, uv, 0);
         float residualCap = lerp(.12, .45, saturate(edge * 4.0)) * residualLimit;
         residual = clamp(residual, -residualCap, residualCap);
+
+        // HUD/reticle protection is a cheap local-structure prior, not OCR or
+        // semantic recognition. It detects thin directional strokes and gives
+        // the screen centre / HUD border a modest prior. No extra dispatch or
+        // intermediate texture is needed.
+        const float3 lumaWeights = float3(.299, .587, .114);
+        float2 lineGradient = float2(abs(dot(e - w, lumaWeights)),
+                                     abs(dot(s - n, lumaWeights)));
+        float lineCoherence = abs(lineGradient.x - lineGradient.y) /
+                              (lineGradient.x + lineGradient.y + .012);
+        float fineStructure = saturate((edge - .004) * 10.0) *
+                              (1.0 - .35 * smoothstep(.35, .95, edge));
+        float centerPrior = 1.0 - smoothstep(.025, .18, length(uv - .5));
+        float borderDistance = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+        float borderPrior = 1.0 - smoothstep(.025, .12, borderDistance);
+        float hudPrior = saturate(max(centerPrior * .85, borderPrior * .55));
+        float hudStructure = saturate(fineStructure *
+            (.25 + .45 * lineCoherence + .30 * hudPrior));
+        float hudKeep = saturate(hudProtect) * hudStructure;
+        // Preserve thin UI strokes and reticles from over-aggressive residuals.
+        residual *= lerp(1.0, .58, hudKeep);
         c = saturate(c + residual * neuralGain);
     }
     if (flags & 2) {
@@ -191,11 +213,8 @@ V vs_main(uint i : SV_VertexID) {
     o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return o;
 }
-float3 H(int2 p) { return Hist[clamp(p, int2(0, 0), int2(outSize) - 1)].rgb; }
-
 float4 ps_sharp(V i) : SV_Target {
-    // Fast path: bypass the full-resolution compute intermediate entirely.
-    // With 0% sharpening, this is one linear sample per displayed pixel.
+    // Direct scaling path: sample the captured image into the current output viewport.
     if (flags & 4) {
         float3 c = Cur.SampleLevel(Lin, i.uv, 0).rgb;
         if (sharp > 0.001) {
@@ -206,17 +225,24 @@ float4 ps_sharp(V i) : SV_Target {
             float3 e = Cur.Load(int3(inSrc(p + int2( 1, 0)), 0)).rgb;
             float3 mn = min(c, min(min(n, s), min(w, e)));
             float3 mx = max(c, max(max(n, s), max(w, e)));
-            // Slightly narrower source-space kernel keeps thin UI strokes intact.
             float3 k = -.12 * sharp * sqrt(saturate(min(mn, 1 - mx) / max(mx, 1e-4)));
             c = saturate((c + (n + s + w + e) * k) / (1 + 4 * k));
         }
         return float4(c, 1);
     }
 
-    int2 p = int2(i.pos.xy - off);
-    float3 c = H(p), n = H(p + int2(0, -1)), s = H(p + int2(0, 1));
-    float3 w = H(p + int2(-1, 0)), e = H(p + int2(1, 0));
-    float3 mn = min(c, min(min(n, s), min(w, e))), mx = max(c, max(max(n, s), max(w, e)));
+    // The neural history remains at logical output resolution. Sampling by UV
+    // lets the DXGI back buffer run below native resolution before stretch-to-window.
+    float3 c = Hist.SampleLevel(Lin, i.uv, 0).rgb;
+    if (sharp <= 0.001) return float4(c, 1);
+
+    float2 texel = rcp(max(float2(outSize) * max(drawScale, .01), 1.0));
+    float3 n = Hist.SampleLevel(Lin, i.uv - float2(0, texel.y), 0).rgb;
+    float3 s = Hist.SampleLevel(Lin, i.uv + float2(0, texel.y), 0).rgb;
+    float3 w = Hist.SampleLevel(Lin, i.uv - float2(texel.x, 0), 0).rgb;
+    float3 e = Hist.SampleLevel(Lin, i.uv + float2(texel.x, 0), 0).rgb;
+    float3 mn = min(c, min(min(n, s), min(w, e)));
+    float3 mx = max(c, max(max(n, s), max(w, e)));
     float3 k = -.2 * sharp * sqrt(saturate(min(mn, 1 - mx) / max(mx, 1e-4)));
     return float4(saturate((c + (n + s + w + e) * k) / (1 + 4 * k)), 1);
 }
