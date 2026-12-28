@@ -81,3 +81,12 @@ A segunda intervenção adapta a resolução do backbuffer DXGI do overlay para 
 O controlador baixa uma etapa quando desenho GPU >= 8 ms, adiamentos GPU >= 8 ou idade >= 60 ms. Recupera uma etapa após oito janelas estáveis com desenho <= 5,5 ms, até um adiamento e idade <= 40 ms. A alteração de backbuffer só é tentada após a conclusão do trabalho GPU e disponibilidade do waitable object; se ResizeBuffers/RTV falhar, a aplicação tenta recriar/recuperar o buffer anterior e desativa novas tentativas nesta sessão.
 
 Esta mudança tem compromisso visual: o upscaler mantém sua reconstrução lógica em 1080p, mas rasterizar a saída em 85%/70% pode suavizar detalhes finos. A qualidade final e a redução de tempo GPU precisam ser medidas na RX 560; não há benchmark local de hardware nesta auditoria.
+
+
+## Instrumentação adicional após a captura em saída 70%
+
+A captura mais recente mostra `saida auto 70%`, `desenho 0,18 ms`, IA 0,96 ms e composição 0,35 ms, mas IA/Present continuam em 16/s. WGC registra 26 eventos/s e a cadência por timestamp estima ~30/s, com idade de 52,5 ms. Há zero adiamentos GPU na janela, mas a fila aparece 1/1. Portanto, o custo GPU medido do desenho final caiu bastante após o backbuffer adaptativo, mas a taxa de processamento ainda não acompanha a cadência observada de captura. Isso demonstra que a resolução adaptativa reduziu o estágio que pretendia reduzir, mas não resolveu a limitação de cadência.
+
+O contador anterior `adiamentos GPU` não cobre a espera pelo waitable object DXGI: o tick chama `swapSlotReady()` antes de `GpuFrameGate::tryBegin()`, de modo que, enquanto o slot não está disponível, a tentativa do gate nem acontece e o contador de adiamentos permanece zero. O painel agora mede independentemente o tempo de conclusão do gate (`gpuFrameGate.submit` até a primeira observação de conclusão), a duração/quantidade das esperas do frame-latency waitable object, timeouts fail-open e a origem dos despertares do loop (WGC, DXGI slot, fence GPU e timeout).
+
+O próximo diagnóstico deve comparar `gate` e `slot`: gate alto com slot baixo aponta para espera/contensão da GPU; slot alto com gate baixo aponta para frame-latency pacing/DXGI; ambos baixos, com WGC baixo, aponta para a frequência de captura; todos baixos com IA FPS baixo sugere custo CPU/loop/outro ramo ainda não instrumentado. Os contadores são atualizados em janelas e ainda precisam de confirmação no computador do usuário.
