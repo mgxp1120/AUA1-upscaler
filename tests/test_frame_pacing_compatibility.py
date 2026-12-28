@@ -66,6 +66,13 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn("captureAgeMs", self.main)
         self.assertIn("captureIntervalMs", self.main)
 
+    def test_capture_age_is_updated_while_waiting_between_frames(self):
+        self.assertIn("LONGLONG lastCaptureQpc{}", self.main)
+        self.assertIn("void updateCaptureAge();", self.main)
+        self.assertIn("void updateCaptureAge() {", self.main)
+        self.assertIn("updateCaptureAge();", self.main)
+        self.assertIn("gpuFrameGate.poll(ctx.get());\n    updateCaptureAge();", self.main)
+
     def test_owned_game_windows_keep_overlay_active(self):
         self.assertIn("GetAncestor(foreground, GA_ROOTOWNER) == game", self.main)
         self.assertIn("gamePid == foregroundPid", self.main)
