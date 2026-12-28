@@ -235,7 +235,13 @@ float4 ps_sharp(V i) : SV_Target {
     }
 
     int2 p = int2(i.pos.xy - off);
-    float3 c = H(p), n = H(p + int2(0, -1)), s = H(p + int2(0, 1));
+    float3 c = H(p);
+    // With sharpening disabled, avoid four full-resolution neighbour loads.
+    // This path is especially important when neural reconstruction is enabled:
+    // unlike the direct path above, the output comes from the composed history.
+    if (sharp <= 0.001) return float4(c, 1);
+
+    float3 n = H(p + int2(0, -1)), s = H(p + int2(0, 1));
     float3 w = H(p + int2(-1, 0)), e = H(p + int2(1, 0));
     float3 mn = min(c, min(min(n, s), min(w, e))), mx = max(c, max(max(n, s), max(w, e)));
     float3 k = -.2 * sharp * sqrt(saturate(min(mn, 1 - mx) / max(mx, 1e-4)));
