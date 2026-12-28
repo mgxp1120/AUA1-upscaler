@@ -1363,10 +1363,26 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         if (!overlay) { WaitMessage(); continue; }
         const bool work = pendingFrame || dirty;
         const bool needSlot = work && latencyHandle && !slotHeld && syncEnabled();
-        HANDLE waitHandles[]{frameEvent, latencyHandle};
-        const DWORD woke = MsgWaitForMultipleObjects(needSlot ? 2 : 1, waitHandles, FALSE,
-            work && !needSlot ? 8 : 50, QS_ALLINPUT);
-        if (needSlot && woke == WAIT_OBJECT_0 + 1) slotHeld = true;
+        const bool needGpu = work && gpuFrameGate.pendingCount() > 0;
+        const HANDLE gpuEvent = needGpu ? gpuFrameGate.completionEvent() : nullptr;
+        HANDLE waitHandles[3]{frameEvent, nullptr, nullptr};
+        DWORD handleCount = 1;
+        DWORD latencyIndex = MAXDWORD;
+        if (needSlot) {
+            latencyIndex = handleCount;
+            waitHandles[handleCount++] = latencyHandle;
+        }
+        if (gpuEvent) waitHandles[handleCount++] = gpuEvent;
+
+        // A D3D11.4 fence wakes this loop as soon as the submitted GPU work
+        // completes. Older drivers fall back to a short query-poll interval.
+        DWORD timeoutMs = 50;
+        if (work && needGpu && !gpuEvent) timeoutMs = 2;
+        else if (work && !needSlot && !needGpu) timeoutMs = 8;
+        const DWORD woke = MsgWaitForMultipleObjects(handleCount, waitHandles, FALSE,
+            timeoutMs, QS_ALLINPUT);
+        if (latencyIndex != MAXDWORD && woke == WAIT_OBJECT_0 + latencyIndex)
+            slotHeld = true;
         try { tick(); }
         catch (winrt::hresult_error const& e) { stop(); resetIfDeviceLost(); MessageBoxW(ui, e.message().c_str(), L"AUA1", MB_ICONERROR); }
     }
