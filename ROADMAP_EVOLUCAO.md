@@ -19,9 +19,11 @@ Os pesos de produção não foram modificados nesta revisão. O conjunto anterio
 ## Etapa 2 — Desempenho, VRAM e fluidez
 
 ### Implementado nesta branch
-- A apresentação da sobreposição passa a usar sempre intervalo zero e `DXGI_PRESENT_DO_NOT_WAIT`.
-- O waitable object continua limitando a fila da swap chain, mas não cria um segundo VSync sobre o jogo.
-- Se o handle do driver não sinalizar dentro de 250 ms, somente o gate waitable é desabilitado; a apresentação continua não bloqueante.
+- O controle **VSync do monitor** usa `Present(1, 0)` para sincronizar o overlay ao VBlank; desligado, usa `Present(0, DXGI_PRESENT_DO_NOT_WAIT)`.
+- O waitable object e `SetMaximumFrameLatency(1)` limitam a fila da swap chain; não são o relógio de VBlank.
+- A conclusão GPU usa D3D11.4 fence + evento Win32 quando disponível; drivers sem fence usam `D3D11_QUERY_EVENT` e polling curto.
+- A fila de processamento mantém um único frame em voo, priorizando a captura mais recente.
+- A sincronização é com o monitor, não com o `Present` interno do jogo; WGC não oferece esse evento nem vetores nativos.
 
 ### Próximas otimizações
 - Reduzir o custo do modelo Alta, hoje composto por três estágios convolucionais e dois intermediários de 4 slices.
