@@ -1056,8 +1056,8 @@ bool present(bool cursorOn) {
     gpuProfiler.endFrame(ctx.get());
     if (presentHr == DXGI_ERROR_WAS_STILL_DRAWING) {
         ++presentBusyRefusals;
-        // The waitable-object signal was consumed before this rejected Present.
-        // Release the local token so the next attempt waits for a fresh signal.
+        // This rejection is expected only in immediate mode. Clear any stale
+        // local queue token so the next attempt checks capacity again.
         slotHeld = false;
         slotWaitSince = 0;
         return false;
@@ -1171,7 +1171,7 @@ void tick() {
                     lastPos = ci.ptScreenPos;
                     dirty = false;
                 } else {
-                    // A non-blocking Present can be refused while DXGI is busy.
+                    // Immediate-mode Present can be refused while DXGI is busy.
                     // Retry the current latest image/cursor on the next loop.
                     dirty = true;
                 }
