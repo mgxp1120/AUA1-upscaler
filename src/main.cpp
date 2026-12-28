@@ -870,10 +870,10 @@ void start() {
     gotFrame = false; startTick = GetTickCount64();
     W = H = captures = processedFrames = shown = 0;
     captureStaleDrops = gpuBusyDeferrals = presentBusyRefusals = 0;
-    captureAgeMs = captureIntervalMs = cpuSubmitMs = 0.0;
+    frameArrivalCallbacks.store(0, std::memory_order_relaxed);
+    captureAgeMs = captureIntervalMs = cpuSubmitMs = presentCpuMs = 0.0;
     lastCaptureTime100ns = 0;
     lastCaptureQpc = 0;
-    captureAgeMs = captureIntervalMs = 0.0;
     outputInvalid = true;
     hidden = false;
     captureHistoryReady = historyValid = false;
