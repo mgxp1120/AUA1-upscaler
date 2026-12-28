@@ -128,6 +128,26 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn('adaptiveSharpnessBypass ? L"reduzida" : L"normal"', self.main)
         self.assertIn("UINT(ai > 0)", self.main)
 
+    def test_adaptive_dxgi_back_buffer_scale_is_bounded_and_hysteretic(self):
+        self.assertIn("constexpr float kAdaptiveOutputScales[]{1.0f, 0.85f, 0.70f};", self.main)
+        self.assertIn("chain->ResizeBuffers(0, width, height", self.main)
+        self.assertIn("DXGI_FORMAT_UNKNOWN, swapChainFlags", self.main)
+        self.assertIn("DXGI_SCALING_STRETCH", self.main)
+        self.assertIn("drawGpuMs >= 8.0", self.main)
+        self.assertIn("gpuBusyDeferrals >= 8 || captureAgeMs >= 60.0", self.main)
+        self.assertIn("drawGpuMs <= 5.5", self.main)
+        self.assertIn("outputStableWindows >= 8", self.main)
+        self.assertIn("applyPendingOutputScale();", self.main)
+        self.assertIn("WaitForSingleObjectEx(latencyHandle, 0, FALSE)", self.main)
+        self.assertIn("saida auto %u%%", self.main)
+        self.assertIn("float(drawScale[2])", self.main)
+
+    def test_output_viewports_scale_with_the_dxgi_back_buffer(self):
+        self.assertIn("float(DW) * outputScaleX, float(DH) * outputScaleY", self.main)
+        self.assertIn("w * outputScaleX, h * outputScaleY", self.main)
+        self.assertIn("{outputScaleX, outputScaleY}, {0.0f, 0.0f}", self.main)
+        self.assertIn("static_assert(sizeof(CB) == 64", self.main)
+
     def test_present_cpu_time_and_per_process_local_memory_budget_are_measured(self):
         self.assertIn("presentCpuMs = double(presentEnd.QuadPart - presentStart.QuadPart)", self.main)
         self.assertIn("com_ptr<IDXGIAdapter3> memoryAdapter", self.main)
