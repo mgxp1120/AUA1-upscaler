@@ -27,7 +27,7 @@ A linha superior separa três medidas que não devem ser confundidas:
 
 - **WGC eventos/s:** callbacks `FrameArrived` observados na thread interna do frame pool.
 - **pool/s:** objetos `Direct3D11CaptureFrame` retirados por `TryGetNextFrame`. Pode contar frames intermediários que são substituídos antes do processamento final.
-- **novos/s:** estimativa de cadência pelas diferenças entre `SystemRelativeTime` de frames processados (`1000 / intervalo`). Esta é a estimativa mais útil para saber quantas imagens novas chegam ao pipeline; compare com `IA` e `Present`.
+- **novos/s:** estimativa de cadência pelas diferenças entre `SystemRelativeTime` de cada frame drenado do pool WGC (`1000 / intervalo`). Esta é a estimativa da cadência de origem antes de o AUA1 substituir capturas intermediárias; compare com `IA` e `Present`.
 
 A **idade** agora é recalculada continuamente a partir do timestamp QPC da última captura, inclusive enquanto não chega um frame novo. Portanto, deve aumentar quando a imagem capturada fica parada.
 
