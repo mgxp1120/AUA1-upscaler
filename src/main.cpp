@@ -327,8 +327,13 @@ GpuProfiler gpuProfiler;
 GpuFrameGate gpuFrameGate;
 aua1::OnlineLearner onlineLearner;
 LARGE_INTEGER qpcFrequency{};
-double captureAgeMs{}, captureIntervalMs{}, cpuSubmitMs{};
+double captureAgeMs{}, captureIntervalMs{}, cpuSubmitMs{}, presentCpuMs{};
 int captureStaleDrops{}, gpuBusyDeferrals{}, presentBusyRefusals{};
+std::atomic<uint64_t> frameArrivalCallbacks{0};
+bool captureMinIntervalSet{};
+com_ptr<IDXGIAdapter3> memoryAdapter;
+double processLocalVramMb{}, processLocalBudgetMb{};
+bool processLocalVramValid{};
 int64_t lastCaptureTime100ns{};
 constexpr UINT kLearnIntervalFrames = 120;
 struct LearningReadbackSlot {
@@ -398,6 +403,20 @@ ULONGLONG tick0;
 
 void run(ID3D11ComputeShader* cs, std::initializer_list<ID3D11ShaderResourceView*> in,
          ID3D11UnorderedAccessView* o0, ID3D11UnorderedAccessView* o1, int w, int h);
+
+void updateProcessVideoMemory() {
+    if (!memoryAdapter) { processLocalVramValid = false; return; }
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (SUCCEEDED(memoryAdapter->QueryVideoMemoryInfo(
+        0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) && info.Budget > 0) {
+        constexpr double bytesPerMiB = 1024.0 * 1024.0;
+        processLocalVramMb = double(info.CurrentUsage) / bytesPerMiB;
+        processLocalBudgetMb = double(info.Budget) / bytesPerMiB;
+        processLocalVramValid = true;
+    } else {
+        processLocalVramValid = false;
+    }
+}
 
 void updateCaptureTiming(cap::Direct3D11CaptureFrame const& frame) {
     const int64_t timestamp100ns = frame.SystemRelativeTime().count();
@@ -785,6 +804,8 @@ void start() {
 
     com_ptr<IDXGIAdapter> ad;
     check_hresult(dev.as<IDXGIDevice>()->GetAdapter(ad.put()));
+    memoryAdapter = nullptr;
+    (void)ad->QueryInterface(IID_PPV_ARGS(memoryAdapter.put()));
     com_ptr<IDXGIFactory2> fac;
     check_hresult(ad->GetParent(IID_PPV_ARGS(fac.put())));
     // Use a waitable flip-model chain to cap queue depth when supported. Actual
@@ -817,17 +838,25 @@ void start() {
     check_hresult(interop->CreateForWindow(game, winrt::guid_of<cap::GraphicsCaptureItem>(), winrt::put_abi(item)));
     poolSize = item.Size();
     pool = cap::Direct3D11CaptureFramePool::CreateFreeThreaded(rtDev, FMT, 3, poolSize);
-    pool.FrameArrived([](auto&&, auto&&) { SetEvent(frameEvent); });
+    pool.FrameArrived([](auto&&, auto&&) {
+        frameArrivalCallbacks.fetch_add(1, std::memory_order_relaxed);
+        SetEvent(frameEvent);
+    });
     session = pool.CreateCaptureSession(item);
     session.IsCursorCaptureEnabled(false);
     try { session.IsBorderRequired(false); } catch (...) {}
     // Windows 11 24H2+ limita a captura a ~60 FPS por padrao; libera monitores de 72 Hz ou mais.
+    captureMinIntervalSet = false;
     try {
-        [](auto& s) {
-            if constexpr (requires { s.MinUpdateInterval(std::chrono::milliseconds(1)); })
+        captureMinIntervalSet = [](auto& s) {
+            if constexpr (requires { s.MinUpdateInterval(std::chrono::milliseconds(1)); }) {
                 s.MinUpdateInterval(std::chrono::milliseconds(1));
+                return true;
+            } else {
+                return false;
+            }
         }(session);
-    } catch (...) {}
+    } catch (...) { captureMinIntervalSet = false; }
     session.StartCapture();
     gotFrame = false; startTick = GetTickCount64();
     W = H = captures = processedFrames = shown = 0;
@@ -1049,9 +1078,15 @@ bool present(bool cursorOn) {
     // With sync enabled, align overlay presentation to the monitor's next VBlank.
     // The waitable object limits queued frames; it is not itself a VBlank clock.
     // Immediate non-blocking mode remains available when monitor sync is disabled.
+    LARGE_INTEGER presentStart{}, presentEnd{};
+    QueryPerformanceCounter(&presentStart);
     const HRESULT presentHr = syncEnabled()
         ? chain->Present(1, 0)
         : chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+    QueryPerformanceCounter(&presentEnd);
+    if (qpcFrequency.QuadPart > 0)
+        presentCpuMs = double(presentEnd.QuadPart - presentStart.QuadPart) *
+            1000.0 / double(qpcFrequency.QuadPart);
     gpuFrameGate.submit(ctx.get());
     gpuProfiler.endFrame(ctx.get());
     if (presentHr == DXGI_ERROR_WAS_STILL_DRAWING) {
@@ -1101,6 +1136,7 @@ void drawHud(const wchar_t* text) {
 
 void tick() {
     gpuProfiler.poll(ctx.get());
+    gpuFrameGate.poll(ctx.get());
     pollLearningReadbacks();
     if (!IsWindow(game)) return stop();
     if (!isSelectedGameForeground()) {
@@ -1191,18 +1227,30 @@ void tick() {
 
     const ULONGLONG ms = GetTickCount64() - tick0;
     if (ms >= 500) {
-        const double captureFps = captures * 1000.0 / ms;
+        const double callbackFps = double(frameArrivalCallbacks.exchange(0, std::memory_order_relaxed)) * 1000.0 / ms;
+        const double poolFramesFps = captures * 1000.0 / ms;
+        const double timestampFps = captureIntervalMs > 0.0 ? 1000.0 / captureIntervalMs : 0.0;
         const double processFps = processedFrames * 1000.0 / ms;
         const double displayFps = shown * 1000.0 / ms;
         const wchar_t* names[]{L"Desligada", L"Leve", L"Alta"};
+        updateProcessVideoMemory();
+        gpuFrameGate.poll(ctx.get());
+        const unsigned gpuPending = gpuFrameGate.pendingCount();
         wchar_t t[512];
         swprintf_s(t, 512,
-            L"Captura %.0f (intervalo %.1f ms, idade %.1f ms) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | fila GPU %u/1 | substituicoes %d / adiamentos GPU %d / recusas Present %d\nGPU ms (amostra 1/8): captura %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f | CPU envio %.2f ms | pior quadro %.0f ms",
-            captureFps, captureIntervalMs, captureAgeMs, processFps, displayFps,
-            W, H, DW, DH, names[sel(aiBox)], gpuFrameGate.pendingCount(), captureStaleDrops, gpuBusyDeferrals, presentBusyRefusals,
+            L"WGC eventos %.0f/s | pool %.0f/s | novos ~%.1f/s (%.1f ms, idade %.1f) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | WGC MinUpdate %ls | fila GPU %u/1 | substituicoes %d / adiamentos GPU %d / recusas Present %d\nGPU ms 1/8: cap %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f | CPU %.2f / Present %.2f ms | VRAM AUA1 %ls | pior %.0f ms",
+            callbackFps, poolFramesFps, timestampFps, captureIntervalMs, captureAgeMs, processFps, displayFps,
+            W, H, DW, DH, names[sel(aiBox)], captureMinIntervalSet ? L"1ms" : L"padrao",
+            gpuPending, captureStaleDrops, gpuBusyDeferrals, presentBusyRefusals,
             gpuProfiler.milliseconds(GpuStage::Capture), gpuProfiler.milliseconds(GpuStage::Motion),
             gpuProfiler.milliseconds(GpuStage::Neural), gpuProfiler.milliseconds(GpuStage::Composite),
-            gpuProfiler.milliseconds(GpuStage::Presentation), cpuSubmitMs, worstShownMs);
+            gpuProfiler.milliseconds(GpuStage::Presentation), cpuSubmitMs, presentCpuMs,
+            processLocalVramValid ? L"consultavel" : L"n/d", worstShownMs);
+        if (processLocalVramValid) {
+            wchar_t suffix[96]{};
+            swprintf_s(suffix, L" (%.0f/%.0fMB)", processLocalVramMb, processLocalBudgetMb);
+            wcscat_s(t, suffix);
+        }
         SetWindowTextW(status, t);
         if (onlineLearner.running()) {
             wchar_t learnerText[192]{};
@@ -1363,7 +1411,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         if (!overlay) { WaitMessage(); continue; }
         const bool work = pendingFrame || dirty;
         const bool needSlot = work && latencyHandle && !slotHeld && syncEnabled();
-        const bool needGpu = work && gpuFrameGate.pendingCount() > 0;
+        const bool needGpu = gpuFrameGate.pendingCount() > 0;
         const HANDLE gpuEvent = needGpu ? gpuFrameGate.completionEvent() : nullptr;
         HANDLE waitHandles[3]{frameEvent, nullptr, nullptr};
         DWORD handleCount = 1;
