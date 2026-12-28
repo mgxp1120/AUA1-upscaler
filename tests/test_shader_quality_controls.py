@@ -9,14 +9,12 @@ class ShaderQualityControlTests(unittest.TestCase):
     def setUpClass(cls):
         cls.shader = (ROOT / "src" / "shaders.hlsl").read_text(encoding="utf-8")
 
-    def test_history_output_skips_all_neighbour_reads_when_sharpness_is_zero(self):
-        path = self.shader.split("int2 p = int2(i.pos.xy - off)", 1)[1].split("float3 n =", 1)[0]
-        self.assertIn("float3 c = H(p);", path)
+    def test_history_path_uses_normalized_uv_and_skips_neighbours_when_sharpness_is_zero(self):
+        path = self.shader.split("float4 ps_sharp(V i) : SV_Target", 1)[1].split("float4 ps_cursor", 1)[0]
+        self.assertIn("Hist.SampleLevel(Lin, i.uv, 0).rgb", path)
         self.assertIn("if (sharp <= 0.001) return float4(c, 1);", path)
-        self.assertNotIn("H(p + int2(0, -1))", path)
-        self.assertNotIn("H(p + int2(0, 1))", path)
-        self.assertNotIn("H(p + int2(-1, 0))", path)
-        self.assertNotIn("H(p + int2(1, 0))", path)
+        self.assertIn("float2 texel = rcp(max(float2(outSize) * max(drawScale, .01), 1.0));", path)
+        self.assertNotIn("H(p + int2", path)
 
     def test_online_hud_protection_reaches_neural_residual(self):
         self.assertIn("float hudKeep = saturate(hudProtect) * hudStructure;", self.shader)
