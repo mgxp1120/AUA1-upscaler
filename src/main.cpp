@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <dxgi1_5.h>
 #include <dwmapi.h>
 #include <magnification.h>
@@ -178,32 +179,83 @@ class GpuFrameGate {
     struct Slot {
         com_ptr<ID3D11Query> complete;
         bool pending{};
+        bool usesFence{};
+        UINT64 fenceValue{};
     };
     std::array<Slot, 1> slots_{};
+    com_ptr<ID3D11Fence> fence_;
+    com_ptr<ID3D11DeviceContext4> context4_;
+    HANDLE completionEvent_{};
+    UINT64 nextFenceValue_{};
     int active_{-1};
     size_t next_{};
 public:
-    void initialize(ID3D11Device* device) {
+    ~GpuFrameGate() {
+        if (completionEvent_) CloseHandle(completionEvent_);
+    }
+
+    void release() {
+        if (completionEvent_) CloseHandle(completionEvent_);
+        completionEvent_ = nullptr;
+        fence_ = nullptr;
+        context4_ = nullptr;
+        for (auto& slot : slots_) {
+            slot.complete = nullptr;
+            slot.pending = false;
+            slot.usesFence = false;
+            slot.fenceValue = 0;
+        }
+        nextFenceValue_ = 0;
+        active_ = -1;
+        next_ = 0;
+    }
+
+    void initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
+        release();
         D3D11_QUERY_DESC desc{D3D11_QUERY_EVENT, 0};
         for (auto& slot : slots_)
-            if (!slot.complete) check_hresult(device->CreateQuery(&desc, slot.complete.put()));
+            check_hresult(device->CreateQuery(&desc, slot.complete.put()));
+
+        // D3D11.4 fences provide an event-driven completion signal. Keep the
+        // classic event-query path as a fallback for older drivers/devices.
+        com_ptr<ID3D11Device5> device5;
+        com_ptr<ID3D11DeviceContext4> context4;
+        if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(device5.put()))) &&
+            SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(context4.put())))) {
+            com_ptr<ID3D11Fence> fence;
+            if (SUCCEEDED(device5->CreateFence(0, D3D11_FENCE_FLAG_NONE,
+                                               IID_PPV_ARGS(fence.put())))) {
+                HANDLE eventHandle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                if (eventHandle) {
+                    fence_ = std::move(fence);
+                    context4_ = std::move(context4);
+                    completionEvent_ = eventHandle;
+                }
+            }
+        }
     }
 
     void poll(ID3D11DeviceContext* context) {
         if (!context) return;
         for (auto& slot : slots_) {
             if (!slot.pending) continue;
+            if (slot.usesFence && fence_) {
+                const UINT64 completed = fence_->GetCompletedValue();
+                if (completed >= slot.fenceValue || completed == UINT64_MAX)
+                    slot.pending = false;
+                continue;
+            }
             BOOL complete = FALSE;
             const HRESULT hr = context->GetData(slot.complete.get(), &complete, sizeof complete,
                 D3D11_ASYNC_GETDATA_DONOTFLUSH);
             if (SUCCEEDED(hr) && complete) slot.pending = false;
-            else if (FAILED(hr)) slot.pending = false; // Device-removal errors are handled by the next D3D call.
+            else if (FAILED(hr)) slot.pending = false;
         }
     }
 
     bool ready(ID3D11DeviceContext* context) {
         poll(context);
-        for (auto& slot : slots_) if (!slot.pending) return true;
+        for (auto const& slot : slots_) if (!slot.pending) return true;
         return false;
     }
 
@@ -224,14 +276,40 @@ public:
     void submit(ID3D11DeviceContext* context) {
         if (active_ < 0 || !context) return;
         auto& slot = slots_[static_cast<size_t>(active_)];
+        slot.usesFence = false;
+        slot.fenceValue = 0;
+
+        if (fence_ && context4_ && completionEvent_) {
+            const UINT64 value = ++nextFenceValue_;
+            const HRESULT armed = fence_->SetEventOnCompletion(value, completionEvent_);
+            const HRESULT signaled = SUCCEEDED(armed) ? context4_->Signal(fence_.get(), value) : armed;
+            if (SUCCEEDED(armed) && SUCCEEDED(signaled)) {
+                slot.fenceValue = value;
+                slot.usesFence = true;
+                slot.pending = true;
+                active_ = -1;
+                return;
+            }
+            // An unsupported/failed fence signal falls back to the event query.
+        }
+
         context->End(slot.complete.get());
         slot.pending = true;
         active_ = -1;
     }
 
+    HANDLE completionEvent() const {
+        for (auto const& slot : slots_)
+            if (slot.pending && slot.usesFence) return completionEvent_;
+        return nullptr;
+    }
+
     void cancel() { active_ = -1; }
+
     unsigned pendingCount() const {
-        return static_cast<unsigned>(slots_[0].pending) + static_cast<unsigned>(slots_[1].pending);
+        unsigned count = 0;
+        for (auto const& slot : slots_) count += slot.pending ? 1u : 0u;
+        return count;
     }
 };
 
@@ -557,7 +635,7 @@ void saveSettings() {
 
 void loadSettings() {
     if (settingsFile.empty()) return;
-    // Legacy VSync values are intentionally ignored; overlay sync is no longer configurable.
+    // The saved Sync option enables VSync for the overlay swap chain.
     auto pick = [&](HWND control, PCWSTR key, int fallback, int count) {
         int value = GetPrivateProfileIntW(L"Settings", key, fallback, settingsFile.c_str());
         if (value < 0 || value >= count) value = fallback;
@@ -637,7 +715,7 @@ void stop() {
 // Placa reiniciada (driver caiu/atualizou): descarta tudo para recriar no proximo Iniciar.
 void resetIfDeviceLost() {
     if (!dev || SUCCEEDED(dev->GetDeviceRemovedReason())) return;
-    gpuProfiler = GpuProfiler{}; gpuFrameGate = GpuFrameGate{};
+    gpuProfiler = GpuProfiler{}; gpuFrameGate.release();
     motion = nullptr; conv1 = nullptr; conv2 = nullptr; temporal = nullptr; learnShader = nullptr;
     h1 = nullptr; h2 = nullptr; h3 = nullptr; vs = nullptr; psSharp = nullptr; psCursor = nullptr;
     cbuf = nullptr; blend = nullptr; sampler = nullptr; rtDev = nullptr;
@@ -688,7 +766,7 @@ void start() {
         sd.MinLOD = 0.0f; sd.MaxLOD = 3.402823466e+38F;
         check_hresult(dev->CreateSamplerState(&sd, sampler.put()));
         gpuProfiler.initialize(dev.get());
-        gpuFrameGate.initialize(dev.get());
+        gpuFrameGate.initialize(dev.get(), ctx.get());
 
         com_ptr<::IInspectable> insp;
         check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dev.as<IDXGIDevice>().get(), insp.put()));
@@ -709,9 +787,8 @@ void start() {
     check_hresult(dev.as<IDXGIDevice>()->GetAdapter(ad.put()));
     com_ptr<IDXGIFactory2> fac;
     check_hresult(ad->GetParent(IID_PPV_ARGS(fac.put())));
-    // The overlay does not impose a second VSync clock. Use a waitable flip-model
-    // chain with a one-frame presentation queue when supported, then fall back to
-    // the ordinary flip chain for drivers/windows that reject the optional flag.
+    // Use a waitable flip-model chain to cap queue depth when supported. Actual
+    // monitor VSync is selected at Present time; the waitable object is not a clock.
     DXGI_SWAP_CHAIN_DESC1 sc{UINT(mw), UINT(mh), DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, {1, 0},
         DXGI_USAGE_RENDER_TARGET_OUTPUT, 2, DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_FLIP_DISCARD,
         DXGI_ALPHA_MODE_IGNORE, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
@@ -969,11 +1046,12 @@ bool present(bool cursorOn) {
     ctx->OMSetBlendState(nullptr, nullptr, ~0u);
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
     gpuProfiler.endStage(ctx.get(), GpuStage::Presentation);
-    // Submit immediately without blocking the game thread on another VSync.
-    // DXGI_ERROR_WAS_STILL_DRAWING is a dropped overlay update, not a fatal error.
-    // Always use interval zero: waitable-object pacing limits queue depth without
-    // adding a second VSync clock on top of the game's own presentation cadence.
-    const HRESULT presentHr = chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+    // With sync enabled, align overlay presentation to the monitor's next VBlank.
+    // The waitable object limits queued frames; it is not itself a VBlank clock.
+    // Immediate non-blocking mode remains available when monitor sync is disabled.
+    const HRESULT presentHr = syncEnabled()
+        ? chain->Present(1, 0)
+        : chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
     gpuFrameGate.submit(ctx.get());
     gpuProfiler.endFrame(ctx.get());
     if (presentHr == DXGI_ERROR_WAS_STILL_DRAWING) {
@@ -1252,9 +1330,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     aiBox = combo(L"IA (Ctrl+Alt+A):", 118, {L"Desligada", L"Leve", L"Alta (mais pesada)"}, 1);
     fpsBox = combo(L"Contador:", 151, {L"Desligado", L"Só FPS", L"Detalhado"}, 1);
     tmpBox = ctl(L"BUTTON", L"Temporal (custa GPU)", BS_AUTOCHECKBOX, 105, 186, 145, 24, 4);
-    ctl(L"BUTTON", L"Ritmo adaptativo", BS_AUTOCHECKBOX, 260, 186, 140, 24, 8);
+    ctl(L"BUTTON", L"VSync do monitor", BS_AUTOCHECKBOX, 260, 186, 140, 24, 8);
     CheckDlgButton(ui, 8, BST_CHECKED);
-    ctl(L"STATIC", L"VSync do jogo é independente; o AUA1 evita um segundo VSync.", 0, 12, 210, 398, 22, 0);
+    ctl(L"STATIC", L"Sincroniza o overlay ao monitor; não limita o FPS do jogo.", 0, 12, 210, 398, 22, 0);
     CheckDlgButton(ui, 4, BST_UNCHECKED); // opt-in: avoids motion + temporal passes by default
     ctl(L"STATIC", L"Tema:", 0, 12, 238, 55, 22, 0);
     themeBox = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 105, 234, 285, 120, 6);
