@@ -119,6 +119,15 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn("const bool needGpu = gpuFrameGate.pendingCount() > 0;", self.main)
         self.assertNotIn("const bool needGpu = work && gpuFrameGate.pendingCount() > 0;", self.main)
 
+    def test_automatic_sharpness_bypass_responds_to_sustained_gpu_pressure(self):
+        self.assertIn("const float effectiveSharpness = adaptiveSharpnessBypass ? 0.0f : requestedSharpness;", self.main)
+        self.assertIn("drawGpuMs >= 6.0 || gpuBusyDeferrals >= 4 || captureAgeMs >= 55.0", self.main)
+        self.assertIn("sharpnessStableWindows >= 6", self.main)
+        self.assertIn("drawGpuMs <= 3.5", self.main)
+        self.assertIn("nitidez auto %ls", self.main)
+        self.assertIn('adaptiveSharpnessBypass ? L"reduzida" : L"normal"', self.main)
+        self.assertIn("UINT(ai > 0)", self.main)
+
     def test_present_cpu_time_and_per_process_local_memory_budget_are_measured(self):
         self.assertIn("presentCpuMs = double(presentEnd.QuadPart - presentStart.QuadPart)", self.main)
         self.assertIn("com_ptr<IDXGIAdapter3> memoryAdapter", self.main)
