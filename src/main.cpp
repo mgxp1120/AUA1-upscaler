@@ -1250,7 +1250,7 @@ void tick() {
         const unsigned gpuPending = gpuFrameGate.pendingCount();
         wchar_t t[512];
         swprintf_s(t, 512,
-            L"WGC eventos %.0f/s | pool %.0f/s | novos ~%.1f/s (%.1f ms, idade %.1f) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | WGC MinUpdate %ls | fila GPU %u/1 | substituicoes %d / adiamentos GPU %d / recusas Present %d\nGPU ms 1/8: cap %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f | CPU %.2f / Present %.2f ms | VRAM AUA1 %ls | pior %.0f ms",
+            L"WGC eventos %.0f/s | pool %.0f/s | novos ~%.1f/s (%.1f ms, idade %.1f) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | WGC MinUpdate %ls | fila GPU %u/1 | substituicoes %d / adiamentos GPU %d / recusas Present %d\nGPU ms (amostra 1/8): cap %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f | CPU %.2f / Present %.2f ms | VRAM AUA1 proc %ls | pior %.0f ms",
             callbackFps, poolFramesFps, timestampFps, captureIntervalMs, captureAgeMs, processFps, displayFps,
             W, H, DW, DH, names[sel(aiBox)], captureMinIntervalSet ? L"1ms" : L"padrao",
             gpuPending, captureStaleDrops, gpuBusyDeferrals, presentBusyRefusals,
