@@ -1220,7 +1220,7 @@ void tick() {
             dirty = true; // refresh the optional FPS overlay only when enabled
         }
         captures = processedFrames = shown = 0;
-        captureStaleDrops = gpuBusyDrops = presentBusyDrops = 0;
+        captureStaleDrops = gpuBusyDeferrals = presentBusyRefusals = 0;
         worstShownMs = 0.0;
         tick0 = GetTickCount64();
     }
