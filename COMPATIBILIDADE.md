@@ -35,6 +35,13 @@ A linha final separa `CPU` (tempo total CPU entre iniciar o processamento e term
 
 `VRAM AUA1 proc.` consulta `IDXGIAdapter3::QueryVideoMemoryInfo` e mostra o uso local atribuído ao processo AUA1 e o orçamento local do processo. **Não representa a VRAM total do jogo ou de todos os processos**; compare com o uso total que ferramentas externas mostram.
 
+
+## Nitidez adaptativa
+
+O estágio de desenho final inclui o pixel shader de saída em toda a resolução do monitor. Quando a nitidez está ligada, o caminho neural lia o texel central e quatro vizinhos por pixel. O shader agora faz retorno antecipado após o texel central quando a nitidez efetiva é zero.
+
+Se o tempo do estágio de desenho chegar a 6 ms, houver pelo menos quatro adiamentos GPU na janela de 500 ms ou a idade do frame ultrapassar 55 ms, o AUA1 zera temporariamente apenas a nitidez adicional. A IA Leve/Alta e o resíduo neural não são desligados. O painel indica “nitidez auto reduzida”. O restauro ocorre depois de seis janelas consecutivas com desenho até 3,5 ms, até um adiamento GPU e idade até 45 ms.
+
 ## Diagnóstico do painel
 
 | Campo | Interpretação |
