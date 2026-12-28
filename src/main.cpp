@@ -330,6 +330,10 @@ GpuFrameGate gpuFrameGate;
 aua1::OnlineLearner onlineLearner;
 LARGE_INTEGER qpcFrequency{};
 double captureAgeMs{}, captureIntervalMs{}, cpuSubmitMs{}, presentCpuMs{};
+double gpuCompletionLastMs{}, gpuCompletionPeakMs{}, swapWaitLastMs{}, swapWaitPeakMs{};
+LONGLONG gpuSubmitQpc{}, swapWaitStartQpc{};
+unsigned gpuCompletionSamples{}, swapWaitMisses{}, swapWaitTimeouts{};
+unsigned loopTicks{}, frameWakeCount{}, latencyWakeCount{}, gpuWakeCount{}, timeoutWakeCount{};
 int captureStaleDrops{}, gpuBusyDeferrals{}, presentBusyRefusals{};
 std::atomic<uint64_t> frameArrivalCallbacks{0};
 bool captureMinIntervalSet{};
@@ -381,20 +385,62 @@ bool outputScaleResizeFailed{};
 constexpr float kAdaptiveOutputScales[]{1.0f, 0.85f, 0.70f};
 constexpr unsigned kAdaptiveOutputPercent[]{100u, 85u, 70u};
 
+void recordSwapSlotAcquired() {
+    slotHeld = true;
+    if (swapWaitStartQpc && qpcFrequency.QuadPart > 0) {
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        const double elapsed = double(std::max<LONGLONG>(0, now.QuadPart - swapWaitStartQpc)) *
+            1000.0 / double(qpcFrequency.QuadPart);
+        swapWaitLastMs = elapsed;
+        swapWaitPeakMs = std::max(swapWaitPeakMs, elapsed);
+        swapWaitStartQpc = 0;
+    }
+    slotWaitSince = 0;
+}
+
+void pollGpuFrameGate() {
+    const unsigned before = gpuFrameGate.pendingCount();
+    gpuFrameGate.poll(ctx.get());
+    const unsigned after = gpuFrameGate.pendingCount();
+    if (gpuSubmitQpc && before > 0 && after == 0 && qpcFrequency.QuadPart > 0) {
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        const double elapsed = double(std::max<LONGLONG>(0, now.QuadPart - gpuSubmitQpc)) *
+            1000.0 / double(qpcFrequency.QuadPart);
+        gpuCompletionLastMs = elapsed;
+        gpuCompletionPeakMs = std::max(gpuCompletionPeakMs, elapsed);
+        ++gpuCompletionSamples;
+        gpuSubmitQpc = 0;
+    }
+}
+
+double currentSwapWaitMs() {
+    if (!swapWaitStartQpc || qpcFrequency.QuadPart <= 0) return 0.0;
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return double(std::max<LONGLONG>(0, now.QuadPart - swapWaitStartQpc)) *
+        1000.0 / double(qpcFrequency.QuadPart);
+}
+
 bool syncEnabled() { return IsDlgButtonChecked(ui, 8) == BST_CHECKED; }
 
 bool swapSlotReady() {
     if (!latencyHandle || !syncEnabled() || slotHeld) return true;
-    if (WaitForSingleObjectEx(latencyHandle, 0, FALSE) == WAIT_OBJECT_0) slotHeld = true;
-    else if (!slotWaitSince) slotWaitSince = GetTickCount64();
-    else if (GetTickCount64() - slotWaitSince > 250) {
+    if (WaitForSingleObjectEx(latencyHandle, 0, FALSE) == WAIT_OBJECT_0) recordSwapSlotAcquired();
+    else if (!slotWaitSince) {
+        slotWaitSince = GetTickCount64();
+        QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&swapWaitStartQpc));
+        ++swapWaitMisses;
+    } else if (GetTickCount64() - slotWaitSince > 250) {
+        ++swapWaitTimeouts;
+        recordSwapSlotAcquired();
         // Fail open once if a driver exposes a waitable object that never signals.
         // Closing this handle disables only queue-depth pacing; Present still
         // follows the selected monitor-VSync or immediate mode.
         CloseHandle(latencyHandle);
         latencyHandle = nullptr;
-        slotHeld = true;
-        slotWaitSince = 0;
+        recordSwapSlotAcquired();
     }
     return slotHeld;
 }
@@ -447,15 +493,22 @@ void applyPendingOutputScale() {
     if (pendingOutputLevel < 0 || pendingOutputLevel > 2 ||
         outputScaleResizeFailed || !chain) return;
 
-    gpuFrameGate.poll(ctx.get());
+    pollGpuFrameGate();
     if (gpuFrameGate.pendingCount() != 0) return;
 
     // Resize only when DXGI has room for another frame, so a back buffer
     // still owned by the presentation queue is not invalidated.
     if (latencyHandle && !slotHeld) {
         const DWORD ready = WaitForSingleObjectEx(latencyHandle, 0, FALSE);
-        if (ready != WAIT_OBJECT_0) return;
-        slotHeld = true;
+        if (ready != WAIT_OBJECT_0) {
+            if (!slotWaitSince) {
+                slotWaitSince = GetTickCount64();
+                QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&swapWaitStartQpc));
+                ++swapWaitMisses;
+            }
+            return;
+        }
+        recordSwapSlotAcquired();
     }
 
     const int level = pendingOutputLevel;
@@ -1212,6 +1265,7 @@ bool present(bool cursorOn) {
         presentCpuMs = double(presentEnd.QuadPart - presentStart.QuadPart) *
             1000.0 / double(qpcFrequency.QuadPart);
     gpuFrameGate.submit(ctx.get());
+    QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&gpuSubmitQpc));
     gpuProfiler.endFrame(ctx.get());
     if (presentHr == DXGI_ERROR_WAS_STILL_DRAWING) {
         ++presentBusyRefusals;
@@ -1260,7 +1314,7 @@ void drawHud(const wchar_t* text) {
 
 void tick() {
     gpuProfiler.poll(ctx.get());
-    gpuFrameGate.poll(ctx.get());
+    pollGpuFrameGate();
     applyPendingOutputScale();
     updateCaptureAge();
     pollLearningReadbacks();
@@ -1408,7 +1462,7 @@ void tick() {
         }
 
         updateProcessVideoMemory();
-        gpuFrameGate.poll(ctx.get());
+        pollGpuFrameGate();
         const unsigned gpuPending = gpuFrameGate.pendingCount();
         wchar_t t[512];
         swprintf_s(t, 512,
@@ -1606,8 +1660,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         else if (work && !needSlot && !needGpu) timeoutMs = 8;
         const DWORD woke = MsgWaitForMultipleObjects(handleCount, waitHandles, FALSE,
             timeoutMs, QS_ALLINPUT);
-        if (latencyIndex != MAXDWORD && woke == WAIT_OBJECT_0 + latencyIndex)
-            slotHeld = true;
+        ++loopTicks;
+        if (woke == WAIT_OBJECT_0) ++frameWakeCount;
+        else if (latencyIndex != MAXDWORD && woke == WAIT_OBJECT_0 + latencyIndex) {
+            ++latencyWakeCount;
+            recordSwapSlotAcquired();
+        } else if (gpuEvent && woke == WAIT_OBJECT_0 + handleCount - 1) {
+            ++gpuWakeCount;
+        } else if (woke == WAIT_TIMEOUT) {
+            ++timeoutWakeCount;
+        }
         try { tick(); }
         catch (winrt::hresult_error const& e) { stop(); resetIfDeviceLost(); MessageBoxW(ui, e.message().c_str(), L"AUA1", MB_ICONERROR); }
     }
