@@ -53,5 +53,5 @@ class OverlayPacingTests(unittest.TestCase):
         self.assertIn("D3D11_ASYNC_GETDATA_DONOTFLUSH", main)
         self.assertIn("GetFrameLatencyWaitableObject", main)
         self.assertNotIn("Present(syncToVBlank", main)
-        self.assertIn("Ritmo adaptativo", main)
+        self.assertIn("VSync do monitor", main)
         self.assertIn("VSync do jogo é independente", main)
