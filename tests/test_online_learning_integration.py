@@ -54,4 +54,4 @@ class OverlayPacingTests(unittest.TestCase):
         self.assertIn("GetFrameLatencyWaitableObject", main)
         self.assertNotIn("Present(syncToVBlank", main)
         self.assertIn("VSync do monitor", main)
-        self.assertIn("VSync do jogo é independente", main)
+        self.assertIn("Sincroniza o overlay ao monitor; não limita o FPS do jogo.", main)
