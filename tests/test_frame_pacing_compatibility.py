@@ -148,6 +148,14 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn("{outputScaleX, outputScaleY}, {0.0f, 0.0f}", self.main)
         self.assertIn("static_assert(sizeof(CB) == 64", self.main)
 
+    def test_gpu_gate_try_begin_does_not_consume_completion_outside_telemetry(self):
+        gate = self.main.split("class GpuFrameGate {", 1)[1].split("\n\nHWND ui", 1)[0]
+        try_begin = gate.split("bool tryBegin(", 1)[1].split("void submit(", 1)[0]
+        self.assertIn("Completion is polled by the instrumented render loop", try_begin)
+        self.assertNotIn("poll(context);", try_begin)
+        self.assertIn("void pollGpuFrameGate()", self.main)
+        self.assertIn("gpuCompletionLastMs = elapsed;", self.main)
+
     def test_dxgi_slot_wait_and_gpu_completion_latency_are_measured_separately(self):
         self.assertIn("void beginSwapSlotWait()", self.main)
         self.assertIn("if (needSlot) beginSwapSlotWait();", self.main)
