@@ -17,6 +17,13 @@ Quando IA e Temporal estão desligados, o aplicativo usa o caminho direto de pix
 - O painel separa eventos `FrameArrived`, frames drenados do pool, estimativa de frames novos por timestamp, idade atualizada continuamente, IA e Present. A contagem do pool pode incluir capturas intermediárias substituídas. `Present/s` significa chamadas aceitas pela swap chain, não scanouts físicos nem quadros únicos do jogo.
 - O callback da captura apenas sinaliza `frameEvent`. As chamadas ao contexto imediato D3D11 permanecem na thread principal; não há `ID3D11Multithread` forçado em cada chamada. O profiler é amostrado em 1 de cada 8 frames.
 
+
+## Nitidez adaptativa sob pressão de GPU
+
+O shader final de saída da reconstrução neural usa uma amostra central da textura composta e, quando a nitidez está ativa, quatro leituras adicionais de vizinhança em resolução de saída. O caminho IA/Temporal agora retorna imediatamente após a amostra central quando a nitidez efetiva é zero, evitando essas quatro leituras e os cálculos de min/max.
+
+O AUA1 reduz automaticamente apenas a nitidez extra quando o tempo GPU do estágio de desenho chega a 6 ms, há pelo menos quatro adiamentos da fila GPU na janela de medição ou a idade da captura passa de 55 ms. A rede neural, os pesos e o resíduo reconstruído continuam ativos. O estado aparece como “nitidez auto reduzida” no painel. A nitidez só volta ao valor selecionado após seis janelas consecutivas com desenho GPU até 3,5 ms, no máximo um adiamento e idade de captura até 45 ms. Essa histerese evita alternância rápida entre estados.
+
 ## Limites de compatibilidade
 
 Use o jogo em **janela** ou **janela sem bordas**. Tela cheia exclusiva pode não ser capturável pelo WGC; conteúdo protegido, certos anti-cheats, janelas elevadas com permissões diferentes e caminhos específicos do driver também podem bloquear ou limitar a captura. Portanto, compatibilidade com literalmente qualquer jogo não pode ser garantida por uma captura externa por janela. Se o jogo não expuser frames à API de captura, o AUA1 precisa de outro método de integração, não de mais ajustes de VSync.
