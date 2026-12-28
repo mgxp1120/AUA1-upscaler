@@ -59,7 +59,7 @@ class FramePacingCompatibilityTests(unittest.TestCase):
 
     def test_capture_coalescing_drops_are_counted_separately(self):
         self.assertIn("if (pendingFrame) ++captureStaleDrops", self.main)
-        self.assertIn("substituicoes %d / adiamentos GPU %d / recusas Present %d", self.main)
+        self.assertIn("substit %d / adiamentos GPU %d / recusas %d", self.main)
 
     def test_wgc_source_cadence_samples_every_drained_frame_before_coalescing(self):
         drain = self.main.split("while (auto f = pool.TryGetNextFrame()) {", 1)[1].split("\n    }", 1)[0]
@@ -77,7 +77,7 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn("void updateCaptureAge();", self.main)
         self.assertIn("void updateCaptureAge() {", self.main)
         self.assertIn("updateCaptureAge();", self.main)
-        self.assertIn("gpuFrameGate.poll(ctx.get());\n    applyPendingOutputScale();\n    updateCaptureAge();", self.main)
+        self.assertIn("pollGpuFrameGate();\n    applyPendingOutputScale();\n    updateCaptureAge();", self.main)
 
     def test_owned_game_windows_keep_overlay_active(self):
         self.assertIn("GetAncestor(foreground, GA_ROOTOWNER) == game", self.main)
@@ -111,7 +111,7 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn("const double callbackFps =", self.main)
         self.assertIn("const double poolFramesFps =", self.main)
         self.assertIn("const double timestampFps = captureIntervalMs > 0.0 ? 1000.0 / captureIntervalMs : 0.0;", self.main)
-        self.assertIn("WGC eventos %.0f/s | pool %.0f/s | novos ~%.1f/s", self.main)
+        self.assertIn("WGC %.0f/s | pool %.0f/s | novos ~%.1f/s", self.main)
         self.assertNotIn("Captura %.0f (intervalo", self.main)
 
     def test_gpu_completion_event_is_polled_even_when_no_capture_is_pending(self):
@@ -124,7 +124,7 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn("drawGpuMs >= 6.0 || gpuBusyDeferrals >= 4 || captureAgeMs >= 55.0", self.main)
         self.assertIn("sharpnessStableWindows >= 6", self.main)
         self.assertIn("drawGpuMs <= 3.5", self.main)
-        self.assertIn("nitidez auto %ls", self.main)
+        self.assertIn("nitidez %ls", self.main)
         self.assertIn('adaptiveSharpnessBypass ? L"reduzida" : L"normal"', self.main)
         self.assertIn("UINT(ai > 0)", self.main)
 
@@ -139,7 +139,7 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn("outputStableWindows >= 8", self.main)
         self.assertIn("applyPendingOutputScale();", self.main)
         self.assertIn("WaitForSingleObjectEx(latencyHandle, 0, FALSE)", self.main)
-        self.assertIn("saida auto %u%%", self.main)
+        self.assertIn("saida %u%%", self.main)
         self.assertIn("float drawScale[2], reserved[2];", self.main)
 
     def test_output_viewports_scale_with_the_dxgi_back_buffer(self):
@@ -147,6 +147,18 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn("w * outputScaleX, h * outputScaleY", self.main)
         self.assertIn("{outputScaleX, outputScaleY}, {0.0f, 0.0f}", self.main)
         self.assertIn("static_assert(sizeof(CB) == 64", self.main)
+
+    def test_dxgi_slot_wait_and_gpu_completion_latency_are_measured_separately(self):
+        self.assertIn("void beginSwapSlotWait()", self.main)
+        self.assertIn("if (needSlot) beginSwapSlotWait();", self.main)
+        self.assertIn("swapWaitStartQpc", self.main)
+        self.assertIn("swapWaitMisses", self.main)
+        self.assertIn("swapWaitTimeouts", self.main)
+        self.assertIn("void pollGpuFrameGate()", self.main)
+        self.assertIn("gpuCompletionLastMs", self.main)
+        self.assertIn("gpuCompletionPeakMs", self.main)
+        self.assertIn("gpuFrameGate.submit(ctx.get());\n    LARGE_INTEGER submitQpc{}", self.main)
+        self.assertIn("wake F%u L%u G%u T%u", self.main)
 
     def test_present_cpu_time_and_per_process_local_memory_budget_are_measured(self):
         self.assertIn("presentCpuMs = double(presentEnd.QuadPart - presentStart.QuadPart)", self.main)
