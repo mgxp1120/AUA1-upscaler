@@ -52,8 +52,9 @@ struct Tex { com_ptr<ID3D11Texture2D> t; com_ptr<ID3D11ShaderResourceView> s; co
 struct CB {
     UINT src[2], dst[2]; float sharp; UINT flags; float off[2];
     float neuralGain, hudProtect, temporalTrust, residualLimit;
+    float drawScale[2], reserved[2];
 };
-static_assert(sizeof(CB) == 48, "HLSL constant-buffer layout must stay 16-byte aligned");
+static_assert(sizeof(CB) == 64, "HLSL constant-buffer layout must stay 16-byte aligned");
 
 enum class GpuStage : size_t { Capture, Motion, Neural, Composite, Presentation, Count };
 
@@ -370,6 +371,13 @@ bool slotHeld, cursorHidden;
 ULONGLONG slotWaitSince;
 LONGLONG lastShownQpc;
 double worstShownMs;
+UINT swapBufferWidth{}, swapBufferHeight{}, swapChainFlags{};
+float outputScaleX{1.0f}, outputScaleY{1.0f};
+unsigned adaptiveOutputLevel{}, outputStableWindows{};
+int pendingOutputLevel{-1};
+bool outputScaleResizeFailed{};
+constexpr float kAdaptiveOutputScales[]{1.0f, 0.85f, 0.70f};
+constexpr unsigned kAdaptiveOutputPercent[]{100u, 85u, 70u};
 
 bool syncEnabled() { return IsDlgButtonChecked(ui, 8) == BST_CHECKED; }
 
@@ -387,6 +395,77 @@ bool swapSlotReady() {
         slotWaitSince = 0;
     }
     return slotHeld;
+}
+
+bool rebuildSwapChainRtv() {
+    if (!chain || !dev) return false;
+    com_ptr<ID3D11Texture2D> back;
+    if (FAILED(chain->GetBuffer(0, IID_PPV_ARGS(back.put())))) return false;
+    com_ptr<ID3D11RenderTargetView> view;
+    if (FAILED(dev->CreateRenderTargetView(back.get(), nullptr, view.put()))) return false;
+    rtv = std::move(view);
+    return true;
+}
+
+bool resizeSwapChainBuffer(UINT width, UINT height) {
+    if (!chain || !ctx || !dev || width < 2 || height < 2) return false;
+    ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    rtv = nullptr;
+    ctx->Flush();
+
+    const HRESULT hr = chain->ResizeBuffers(0, width, height,
+        DXGI_FORMAT_UNKNOWN, swapChainFlags);
+    if (FAILED(hr)) {
+        (void)rebuildSwapChainRtv();
+        return false;
+    }
+    if (!rebuildSwapChainRtv()) return false;
+
+    swapBufferWidth = width;
+    swapBufferHeight = height;
+    const float targetW = float(std::max(1, mon.right - mon.left));
+    const float targetH = float(std::max(1, mon.bottom - mon.top));
+    outputScaleX = float(width) / targetW;
+    outputScaleY = float(height) / targetH;
+    return true;
+}
+
+void applyPendingOutputScale() {
+    if (pendingOutputLevel < 0 || pendingOutputLevel > 2 ||
+        outputScaleResizeFailed || !chain) return;
+
+    gpuFrameGate.poll(ctx.get());
+    if (gpuFrameGate.pendingCount() != 0) return;
+
+    // Resize only when DXGI has room for another frame, so a back buffer
+    // still owned by the presentation queue is not invalidated.
+    if (latencyHandle) {
+        const DWORD ready = WaitForSingleObjectEx(latencyHandle, 0, FALSE);
+        if (ready != WAIT_OBJECT_0) return;
+        slotHeld = true;
+    }
+
+    const int level = pendingOutputLevel;
+    const float scale = kAdaptiveOutputScales[level];
+    const UINT monitorW = UINT(std::max(2, mon.right - mon.left));
+    const UINT monitorH = UINT(std::max(2, mon.bottom - mon.top));
+    const UINT newW = std::max(2u, UINT(std::lround(float(monitorW) * scale)) & ~1u);
+    const UINT newH = std::max(2u, UINT(std::lround(float(monitorH) * scale)) & ~1u);
+
+    if (newW == swapBufferWidth && newH == swapBufferHeight) {
+        adaptiveOutputLevel = unsigned(level);
+        pendingOutputLevel = -1;
+        return;
+    }
+    if (resizeSwapChainBuffer(newW, newH)) {
+        adaptiveOutputLevel = unsigned(level);
+        outputStableWindows = 0;
+    } else {
+        // Retain the current valid buffer if a driver rejects a non-client-sized
+        // flip buffer; do not repeatedly attempt a resize that this driver rejects.
+        outputScaleResizeFailed = true;
+    }
+    pendingOutputLevel = -1;
 }
 
 void showSystemCursor(bool show) {
@@ -731,6 +810,11 @@ void stop() {
     pendingFrame = nullptr; icon = Tex{}; lastCursor = nullptr; dirty = false;
     if (latencyHandle) { CloseHandle(latencyHandle); latencyHandle = nullptr; }
     slotHeld = false; slotWaitSince = 0; lastShownQpc = 0; worstShownMs = 0.0;
+    swapBufferWidth = swapBufferHeight = swapChainFlags = 0;
+    outputScaleX = outputScaleY = 1.0f;
+    adaptiveOutputLevel = outputStableWindows = 0;
+    pendingOutputLevel = -1;
+    outputScaleResizeFailed = false;
     ClipCursor(nullptr);
     showSystemCursor(true);
     if (overlay) DestroyWindow(overlay);
@@ -832,6 +916,13 @@ void start() {
         check_hresult(fac->CreateSwapChainForHwnd(dev.get(), overlay, &sc, nullptr, nullptr, s1.put()));
     }
     chain = s1;
+    swapChainFlags = sc.Flags;
+    swapBufferWidth = UINT(mw);
+    swapBufferHeight = UINT(mh);
+    outputScaleX = outputScaleY = 1.0f;
+    adaptiveOutputLevel = outputStableWindows = 0;
+    pendingOutputLevel = -1;
+    outputScaleResizeFailed = false;
     if (waitableSwapChain) {
         auto chain2 = chain.as<IDXGISwapChain2>();
         if (chain2) {
@@ -991,7 +1082,8 @@ bool process(cap::Direct3D11CaptureFrame const& frame) {
         effectiveSharpness,
         UINT(ai > 0) | (useHistory ? 2u : 0u) | (!needComposite ? 4u : 0u),
         {float(VX), float(VY)}, learned.neuralGain, learned.hudProtection,
-        learned.temporalTrust, learned.residualLimit};
+        learned.temporalTrust, learned.residualLimit,
+        {outputScaleX, outputScaleY}, {0.0f, 0.0f}};
     ctx->UpdateSubresource(cbuf.get(), 0, nullptr, &cb, 0, 0);
     ID3D11Buffer* b = cbuf.get();
     ctx->CSSetConstantBuffers(0, 1, &b);
@@ -1067,7 +1159,8 @@ bool present(bool cursorOn) {
     ID3D11ShaderResourceView* none = nullptr;
     ctx->PSSetShaderResources(0, 1, &srcView);
     ctx->PSSetShaderResources(6, 1, &histView);
-    D3D11_VIEWPORT v{float(VX), float(VY), float(DW), float(DH), 0, 1};
+    D3D11_VIEWPORT v{float(VX) * outputScaleX, float(VY) * outputScaleY,
+        float(DW) * outputScaleX, float(DH) * outputScaleY, 0, 1};
     ctx->RSSetViewports(1, &v);
     ctx->Draw(3, 0);
     ctx->PSSetShaderResources(0, 1, &none);
@@ -1076,7 +1169,8 @@ bool present(bool cursorOn) {
     ctx->OMSetBlendState(blend.get(), nullptr, ~0u);
     ctx->PSSetShader(psCursor.get(), nullptr, 0);
     auto quad = [&](Tex const& t, float x, float y, float w, float h) {
-        D3D11_VIEWPORT q{x, y, w, h, 0, 1};
+        D3D11_VIEWPORT q{x * outputScaleX, y * outputScaleY,
+            w * outputScaleX, h * outputScaleY, 0, 1};
         ID3D11ShaderResourceView* view = t.s.get();
         ctx->RSSetViewports(1, &q);
         ctx->PSSetShaderResources(7, 1, &view);
@@ -1154,6 +1248,7 @@ void drawHud(const wchar_t* text) {
 void tick() {
     gpuProfiler.poll(ctx.get());
     gpuFrameGate.poll(ctx.get());
+    applyPendingOutputScale();
     updateCaptureAge();
     pollLearningReadbacks();
     if (!IsWindow(game)) return stop();
@@ -1277,14 +1372,37 @@ void tick() {
             }
         }
 
+        // Adapt the overlay back-buffer resolution independently from neural
+        // reconstruction. DXGI stretches the smaller flip buffer to the full HWND.
+        const bool outputPressure = drawGpuMs >= 8.0 ||
+            gpuBusyDeferrals >= 8 || captureAgeMs >= 60.0;
+        if (!outputScaleResizeFailed) {
+            if (outputPressure) {
+                outputStableWindows = 0;
+                if (adaptiveOutputLevel < 2)
+                    pendingOutputLevel = int(adaptiveOutputLevel + 1);
+            } else if (adaptiveOutputLevel > 0) {
+                const bool outputStable = drawGpuMs > 0.0 && drawGpuMs <= 5.5 &&
+                    gpuBusyDeferrals <= 1 && captureAgeMs <= 40.0;
+                outputStableWindows = outputStable ? outputStableWindows + 1 : 0;
+                if (outputStableWindows >= 8) {
+                    pendingOutputLevel = int(adaptiveOutputLevel - 1);
+                    outputStableWindows = 0;
+                }
+            } else {
+                outputStableWindows = 0;
+            }
+        }
+
         updateProcessVideoMemory();
         gpuFrameGate.poll(ctx.get());
         const unsigned gpuPending = gpuFrameGate.pendingCount();
         wchar_t t[512];
         swprintf_s(t, 512,
-            L"WGC eventos %.0f/s | pool %.0f/s | novos ~%.1f/s (%.1f ms, idade %.1f) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | WGC MinUpdate %ls | nitidez auto %ls | fila GPU %u/1 | substituicoes %d / adiamentos GPU %d / recusas Present %d\nGPU ms (amostra 1/8): cap %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f | CPU %.2f / Present %.2f ms | VRAM AUA1 proc %ls | pior %.0f ms",
+            L"WGC eventos %.0f/s | pool %.0f/s | novos ~%.1f/s (%.1f ms, idade %.1f) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | WGC MinUpdate %ls | saida auto %u%% | nitidez auto %ls | fila GPU %u/1 | substituicoes %d / adiamentos GPU %d / recusas Present %d\nGPU ms (amostra 1/8): cap %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f | CPU %.2f / Present %.2f ms | VRAM AUA1 proc %ls | pior %.0f ms",
             callbackFps, poolFramesFps, timestampFps, captureIntervalMs, captureAgeMs, processFps, displayFps,
             W, H, DW, DH, names[sel(aiBox)], captureMinIntervalSet ? L"1ms" : L"padrao",
+            kAdaptiveOutputPercent[adaptiveOutputLevel],
             adaptiveSharpnessBypass ? L"reduzida" : L"normal",
             gpuPending, captureStaleDrops, gpuBusyDeferrals, presentBusyRefusals,
             gpuProfiler.milliseconds(GpuStage::Capture), gpuProfiler.milliseconds(GpuStage::Motion),
