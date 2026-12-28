@@ -334,6 +334,8 @@ bool captureMinIntervalSet{};
 com_ptr<IDXGIAdapter3> memoryAdapter;
 double processLocalVramMb{}, processLocalBudgetMb{};
 bool processLocalVramValid{};
+bool adaptiveSharpnessBypass{};
+unsigned sharpnessStableWindows{};
 int64_t lastCaptureTime100ns{};
 LONGLONG lastCaptureQpc{};
 constexpr UINT kLearnIntervalFrames = 120;
@@ -871,6 +873,8 @@ void start() {
     W = H = captures = processedFrames = shown = 0;
     captureStaleDrops = gpuBusyDeferrals = presentBusyRefusals = 0;
     frameArrivalCallbacks.store(0, std::memory_order_relaxed);
+    adaptiveSharpnessBypass = false;
+    sharpnessStableWindows = 0;
     captureAgeMs = captureIntervalMs = cpuSubmitMs = presentCpuMs = 0.0;
     lastCaptureTime100ns = 0;
     lastCaptureQpc = 0;
@@ -981,8 +985,10 @@ bool process(cap::Direct3D11CaptureFrame const& frame) {
 
     const aua1::AdaptiveControls learned = onlineLearner.running()
         ? onlineLearner.controls() : aua1::AdaptiveControls{};
+    const float requestedSharpness = float(SendMessageW(sharpBox, CB_GETCURSEL, 0, 0)) / 4.f;
+    const float effectiveSharpness = adaptiveSharpnessBypass ? 0.0f : requestedSharpness;
     CB cb{{UINT(W), UINT(H)}, {UINT(DW), UINT(DH)},
-        float(SendMessageW(sharpBox, CB_GETCURSEL, 0, 0)) / 4.f,
+        effectiveSharpness,
         UINT(ai > 0) | (useHistory ? 2u : 0u) | (!needComposite ? 4u : 0u),
         {float(VX), float(VY)}, learned.neuralGain, learned.hudProtection,
         learned.temporalTrust, learned.residualLimit};
@@ -1248,14 +1254,38 @@ void tick() {
         const double processFps = processedFrames * 1000.0 / ms;
         const double displayFps = shown * 1000.0 / ms;
         const wchar_t* names[]{L"Desligada", L"Leve", L"Alta"};
+
+        // Under sustained GPU pressure, bypass only the optional post-upscale
+        // sharpening taps. The neural reconstruction and its residual stay active.
+        const double drawGpuMs = gpuProfiler.milliseconds(GpuStage::Presentation);
+        const bool sharpeningRequested = sel(sharpBox) > 0;
+        const bool gpuPressure = sharpeningRequested &&
+            (drawGpuMs >= 6.0 || gpuBusyDeferrals >= 4 || captureAgeMs >= 55.0);
+        if (!sharpeningRequested) {
+            adaptiveSharpnessBypass = false;
+            sharpnessStableWindows = 0;
+        } else if (gpuPressure) {
+            adaptiveSharpnessBypass = true;
+            sharpnessStableWindows = 0;
+        } else if (adaptiveSharpnessBypass) {
+            const bool stable = drawGpuMs > 0.0 && drawGpuMs <= 3.5 &&
+                gpuBusyDeferrals <= 1 && captureAgeMs <= 45.0;
+            sharpnessStableWindows = stable ? sharpnessStableWindows + 1 : 0;
+            if (sharpnessStableWindows >= 6) {
+                adaptiveSharpnessBypass = false;
+                sharpnessStableWindows = 0;
+            }
+        }
+
         updateProcessVideoMemory();
         gpuFrameGate.poll(ctx.get());
         const unsigned gpuPending = gpuFrameGate.pendingCount();
         wchar_t t[512];
         swprintf_s(t, 512,
-            L"WGC eventos %.0f/s | pool %.0f/s | novos ~%.1f/s (%.1f ms, idade %.1f) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | WGC MinUpdate %ls | fila GPU %u/1 | substituicoes %d / adiamentos GPU %d / recusas Present %d\nGPU ms (amostra 1/8): cap %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f | CPU %.2f / Present %.2f ms | VRAM AUA1 proc %ls | pior %.0f ms",
+            L"WGC eventos %.0f/s | pool %.0f/s | novos ~%.1f/s (%.1f ms, idade %.1f) | IA %.0f | Present %.0f/s\n%dx%d -> %dx%d | IA %ls | WGC MinUpdate %ls | nitidez auto %ls | fila GPU %u/1 | substituicoes %d / adiamentos GPU %d / recusas Present %d\nGPU ms (amostra 1/8): cap %.2f | mov. %.2f | IA %.2f | comp. %.2f | desenho %.2f | CPU %.2f / Present %.2f ms | VRAM AUA1 proc %ls | pior %.0f ms",
             callbackFps, poolFramesFps, timestampFps, captureIntervalMs, captureAgeMs, processFps, displayFps,
             W, H, DW, DH, names[sel(aiBox)], captureMinIntervalSet ? L"1ms" : L"padrao",
+            adaptiveSharpnessBypass ? L"reduzida" : L"normal",
             gpuPending, captureStaleDrops, gpuBusyDeferrals, presentBusyRefusals,
             gpuProfiler.milliseconds(GpuStage::Capture), gpuProfiler.milliseconds(GpuStage::Motion),
             gpuProfiler.milliseconds(GpuStage::Neural), gpuProfiler.milliseconds(GpuStage::Composite),
