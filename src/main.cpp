@@ -1276,7 +1276,9 @@ bool present(bool cursorOn) {
         presentCpuMs = double(presentEnd.QuadPart - presentStart.QuadPart) *
             1000.0 / double(qpcFrequency.QuadPart);
     gpuFrameGate.submit(ctx.get());
-    QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&gpuSubmitQpc));
+    LARGE_INTEGER submitQpc{};
+    QueryPerformanceCounter(&submitQpc);
+    gpuSubmitQpc = submitQpc.QuadPart;
     gpuProfiler.endFrame(ctx.get());
     if (presentHr == DXGI_ERROR_WAS_STILL_DRAWING) {
         ++presentBusyRefusals;
