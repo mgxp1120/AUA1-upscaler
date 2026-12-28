@@ -1180,6 +1180,10 @@ void tick() {
     // The outer message loop wakes on the WGC frame event (or a 50 ms focus
     // watchdog). Drain to the newest frame and count intentionally superseded ones.
     while (auto f = pool.TryGetNextFrame()) {
+        // Timestamp every frame drained from WGC, including frames that will be
+        // superseded before processing. This measures source cadence, not only
+        // the slower cadence at which AUA1 manages to process frames.
+        updateCaptureTiming(f);
         if (pendingFrame) ++captureStaleDrops;
         pendingFrame = f;
         ++captures;
@@ -1208,7 +1212,6 @@ void tick() {
             LARGE_INTEGER submitStart{}, submitEnd{};
             QueryPerformanceCounter(&submitStart);
             const bool hasNewCapture = static_cast<bool>(frame);
-            if (hasNewCapture) updateCaptureTiming(frame);
             if (on && cursorChanged) loadCursor(ci.hCursor);
 
             const bool outputReady = hasNewCapture ? process(frame) : true;
