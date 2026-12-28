@@ -61,6 +61,12 @@ class FramePacingCompatibilityTests(unittest.TestCase):
         self.assertIn("if (pendingFrame) ++captureStaleDrops", self.main)
         self.assertIn("substituicoes %d / adiamentos GPU %d / recusas Present %d", self.main)
 
+    def test_wgc_source_cadence_samples_every_drained_frame_before_coalescing(self):
+        drain = self.main.split("while (auto f = pool.TryGetNextFrame()) {", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("updateCaptureTiming(f);", drain)
+        self.assertIn("pendingFrame = f;", drain)
+        self.assertNotIn("updateCaptureTiming(frame)", self.main)
+
     def test_capture_timing_uses_wgc_compositor_timestamp(self):
         self.assertIn("frame.SystemRelativeTime().count()", self.main)
         self.assertIn("captureAgeMs", self.main)
