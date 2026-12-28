@@ -1262,7 +1262,8 @@ void tick() {
             SetWindowTextW(learnStatus, L"ML online: desligado (aprendizado opcional)");
         }
         if (sel(fpsBox) == 1)
-            swprintf_s(t, 512, L"Cap %.0f/s | IA proc. %.0f/s | Envios %.0f/s", captureFps, processFps, displayFps);
+            swprintf_s(t, 512, L"WGC novos ~%.1f/s | IA proc. %.0f/s | Present %.0f/s",
+                timestampFps, processFps, displayFps);
         if (sel(fpsBox) > 0) {
             drawHud(t);
             dirty = true; // refresh the optional FPS overlay only when enabled
