@@ -440,7 +440,7 @@ void applyPendingOutputScale() {
 
     // Resize only when DXGI has room for another frame, so a back buffer
     // still owned by the presentation queue is not invalidated.
-    if (latencyHandle) {
+    if (latencyHandle && !slotHeld) {
         const DWORD ready = WaitForSingleObjectEx(latencyHandle, 0, FALSE);
         if (ready != WAIT_OBJECT_0) return;
         slotHeld = true;
